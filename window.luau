@@ -156,6 +156,53 @@ local function open_or_switch_workspace(cx: WindowCx, rec: WorkspaceRecord): ()
 	tern.chrome.refresh()
 end
 
+--- The shell pane of `session_id`: the focused pane when it belongs to that session, else the
+--- session's first terminal pane. nil when the session has no shell to type into.
+local function session_shell_pane(cx: WindowCx, session_id: number): number?
+	local tabs: { [number]: boolean } = {}
+	for _, info in cx.session:sessions() do
+		if info.id == session_id then
+			for _, tab in info.tabs do
+				tabs[tab] = true
+			end
+		end
+	end
+	if next(tabs) == nil then
+		return nil
+	end
+
+	local focused = cx.session:focused()
+	if focused ~= nil then
+		local pane = cx.session:pane(focused)
+		if pane ~= nil and pane.tab ~= nil and tabs[pane.tab] == true then
+			return focused
+		end
+	end
+
+	for _, pane in cx.session:panes() do
+		if pane.kind == "terminal" and pane.tab ~= nil and tabs[pane.tab] == true then
+			return pane.pane
+		end
+	end
+	return nil
+end
+
+--- Types the configured setup commands into the new session's shell, so they run where the
+--- user can watch, interrupt and re-run them: a command that fails leaves the workspace, its
+--- session and its record in place. The list becomes one line, which the shell parses whole
+--- before running any of it, so a command that reads stdin cannot swallow the ones after it.
+local function run_setup_commands(cx: WindowCx, session_id: number, commands: { string }): ()
+	if #commands == 0 then
+		return
+	end
+	local pane = session_shell_pane(cx, session_id)
+	if pane == nil then
+		cx:toast("error", "Setup commands not run", "The new session has no shell pane")
+		return
+	end
+	cx:run(pane, table.concat(commands, "; ") .. "\r")
+end
+
 --- The second line of a base-branch failure: git's or the plugin's own reason, plus the scope that
 --- named the branch, since that setting is the one the user has to change.
 local function base_branch_detail(effective: config.Effective, err: string?): string
@@ -172,6 +219,7 @@ end
 -- 3. Resolve base branch & workspace location from config
 -- 4. Create git worktree
 -- 5. Open workspace as a new Tern session and persist metadata
+-- 6. Type the configured setup commands into the new session's shell
 local function start_create_flow(cx: WindowCx, start_dir: string?): ()
 	if tern.runtime.os == "ios" then
 		cx:toast("error", "Workspaces require desktop Tern", "Git worktrees cannot run on iOS")
@@ -318,6 +366,8 @@ local function start_create_flow(cx: WindowCx, start_dir: string?): ()
 						return
 					end
 					cx4:toast("success", "Workspace created", branch_name .. " → " .. worktree_path)
+					-- Last, so anything this raises cannot lose the record or the session binding.
+					run_setup_commands(cx4, session.id, effective_cfg.setup_commands)
 				end)
 			end)
 		end)
@@ -569,8 +619,169 @@ local function describe_base(effective: config.Effective): string
 	return effective.base_branch .. " · " .. effective.base_branch_source
 end
 
---- The settings picker: this repository's base branch (when the focused pane is in one),
---- the base branch shared by every repository, and the workspace location.
+--- The setup commands a settings row describes, with the scope they came from (nil: the list
+--- shared by every repository, which carries no source of its own).
+local function describe_setup(commands: { string }, source: string?): string
+	local count = #commands
+	if count == 0 then
+		if source == nil or source == config.SOURCE_AUTO then
+			return "none"
+		end
+		return "none · " .. source
+	end
+	local label = if count == 1 then "1 command" else tostring(count) .. " commands"
+	return if source == nil then label else label .. " · " .. source
+end
+
+--- One scope's setup commands: how to read them, whether it stores a list of its own, and how
+--- to save or clear that list.
+type SetupScope = {
+	title: string,
+	read: () -> { string },
+	has_override: () -> boolean,
+	save: (commands: { string }) -> (),
+	clear: () -> (),
+}
+
+--- Edits one scope's setup commands row by row: a line can be edited, appended, removed or the
+--- whole override cleared, and the picker reopens after every change so a list can be built in
+--- one visit. The scope's readers re-read what was stored, so the rows show saved values.
+local function edit_setup_commands(cx: WindowCx, scope: SetupScope): ()
+	local commands = scope.read()
+	local items: { PickItem } = {}
+	for index, command in ipairs(commands) do
+		table.insert(items, {
+			id = "edit:" .. tostring(index),
+			label = clip(command, 120),
+			detail = "Edit this line",
+			group = "Commands",
+			icon = "sliders",
+		})
+	end
+	if #commands < config.MAX_SETUP_COMMANDS then
+		table.insert(items, {
+			id = "add",
+			label = "Add command",
+			detail = "Append a line",
+			group = "Change",
+			icon = "folder-plus",
+		})
+	end
+	if #commands > 0 then
+		table.insert(items, {
+			id = "remove",
+			label = "Remove a command",
+			group = "Change",
+			icon = "trash",
+		})
+	end
+	if scope.has_override() then
+		table.insert(items, {
+			id = "clear",
+			label = "Clear these commands",
+			detail = "Fall back to the next scope",
+			group = "Change",
+			icon = "x",
+		})
+	end
+	table.insert(items, { id = "done", label = "Done", group = "Change" })
+
+	cx:pick({
+		placeholder = scope.title,
+		icon = "sliders",
+		action = "edit",
+		items = items,
+	}):next(function(choice, err, cx1)
+		if cx1 == nil or err ~= nil or choice == nil then
+			return
+		end
+		local id = choice.id
+
+		if id == "done" then
+			local count = #scope.read()
+			local detail = if count == 0
+				then "none"
+				elseif count == 1 then "1 command"
+				else tostring(count) .. " commands"
+			cx1:toast("success", scope.title .. " saved", detail)
+		elseif id == "add" then
+			cx1:prompt({
+				placeholder = "Shell line to run in the new session",
+				icon = "folder-plus",
+				action = "add",
+			}):next(function(raw, prompt_err, cx2)
+				local next_line = if raw ~= nil then trim(raw) else ""
+				if cx2 == nil or prompt_err ~= nil or next_line == "" then
+					return
+				end
+				local next_commands = table.clone(commands)
+				table.insert(next_commands, next_line)
+				scope.save(next_commands)
+				edit_setup_commands(cx2, scope)
+			end)
+		elseif id == "remove" then
+			local removals: { PickItem } = {
+				{ id = "cancel", label = "Cancel", detail = "Change nothing", icon = "x" },
+			}
+			for index, command in ipairs(commands) do
+				table.insert(removals, {
+					id = tostring(index),
+					label = clip(command, 120),
+					detail = "Remove this line",
+					icon = "trash",
+				})
+			end
+			cx1:pick({
+				placeholder = scope.title .. " · remove",
+				icon = "trash",
+				action = "remove",
+				items = removals,
+			}):next(function(picked, pick_err, cx2)
+				if cx2 == nil or pick_err ~= nil or picked == nil then
+					return
+				end
+				local index = tonumber(picked.id)
+				local command = if index ~= nil then commands[index] else nil
+				if command == nil then
+					edit_setup_commands(cx2, scope)
+					return
+				end
+				local next_commands = table.clone(commands)
+				table.remove(next_commands, index)
+				scope.save(next_commands)
+				edit_setup_commands(cx2, scope)
+			end)
+		elseif id == "clear" then
+			scope.clear()
+			edit_setup_commands(cx1, scope)
+		else
+			local index = tonumber(string.match(id, "^edit:(%d+)$"))
+			local command = if index ~= nil then commands[index] else nil
+			if command == nil then
+				return
+			end
+			cx1:prompt({
+				value = command,
+				placeholder = "Shell line to run in the new session",
+				icon = "sliders",
+				action = "save",
+			}):next(function(raw, prompt_err, cx2)
+				local next_line = if raw ~= nil then trim(raw) else ""
+				if cx2 == nil or prompt_err ~= nil or next_line == "" then
+					return
+				end
+				local next_commands = table.clone(commands)
+				next_commands[index] = next_line
+				scope.save(next_commands)
+				edit_setup_commands(cx2, scope)
+			end)
+		end
+	end)
+end
+
+--- The settings picker: this repository's base branch and setup commands (when the focused
+--- pane is in one), the base branch and setup commands shared by every repository, and the
+--- workspace location.
 local function start_configure_flow(cx: WindowCx): ()
 	local cwd = focused_cwd(cx)
 
@@ -588,7 +799,14 @@ local function start_configure_flow(cx: WindowCx): ()
 				group = "This repository",
 				icon = "branch",
 			})
-			if config.has_repo_override(repo_root) then
+			table.insert(items, {
+				id = "repo_setup",
+				label = "Setup commands for this repo",
+				detail = describe_setup(effective.setup_commands, effective.setup_commands_source),
+				group = "This repository",
+				icon = "sliders",
+			})
+			if config.repo_base_branch_override(repo_root) then
 				table.insert(items, {
 					id = "repo_branch_clear",
 					label = "Clear this repo's base branch",
@@ -607,6 +825,13 @@ local function start_configure_flow(cx: WindowCx): ()
 			icon = "branch",
 		})
 		table.insert(items, {
+			id = "global_setup",
+			label = "Setup commands for all repos",
+			detail = describe_setup(global.setup_commands, nil),
+			group = "Every repository",
+			icon = "sliders",
+		})
+		table.insert(items, {
 			id = "location",
 			label = "Workspace location",
 			detail = effective.location .. " · " .. effective.location_source,
@@ -616,7 +841,7 @@ local function start_configure_flow(cx: WindowCx): ()
 		table.insert(items, {
 			id = "reset",
 			label = "Reset workspace settings",
-			detail = "Forget every base branch and the workspace location",
+			detail = "Forget every base branch, setup command list and the workspace location",
 			group = "Every repository",
 			icon = "revert",
 		})
@@ -644,8 +869,24 @@ local function start_configure_flow(cx: WindowCx): ()
 					)
 				end)
 			elseif choice.id == "repo_branch_clear" and root ~= nil then
-				config.clear_repo_override(root)
+				config.clear_repo_base_branch(root)
 				cx2:toast("success", "Base branch for " .. repo_label .. " cleared")
+			elseif choice.id == "repo_setup" and root ~= nil then
+				edit_setup_commands(cx2, {
+					title = "Setup commands for " .. repo_label,
+					read = function()
+						return config.load_for_repo(root).setup_commands
+					end,
+					has_override = function()
+						return config.repo_setup_commands_override(root)
+					end,
+					save = function(commands)
+						config.set_repo_setup_commands(root, commands)
+					end,
+					clear = function()
+						config.clear_repo_setup_commands(root)
+					end,
+				})
 			elseif choice.id == "global_branch" then
 				prompt_base_branch(cx2, "every repo's", global.base_branch, function(branch, cx3)
 					config.set_global_base_branch(branch)
@@ -655,6 +896,22 @@ local function start_configure_flow(cx: WindowCx): ()
 						if branch ~= "" then branch else "auto-detect"
 					)
 				end)
+			elseif choice.id == "global_setup" then
+				edit_setup_commands(cx2, {
+					title = "Setup commands for every repo",
+					read = function()
+						return config.load_global().setup_commands
+					end,
+					has_override = function()
+						return #config.load_global().setup_commands > 0
+					end,
+					save = function(commands)
+						config.set_global_setup_commands(commands)
+					end,
+					clear = function()
+						config.set_global_setup_commands({})
+					end,
+				})
 			elseif choice.id == "location" then
 				cx2:prompt({
 					value = effective.location,

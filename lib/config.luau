@@ -4,19 +4,25 @@ local config = {}
 
 export type Config = {
 	base_branch: string,
+	setup_commands: { string },
 	location: string,
 }
 
---- The effective settings for one repository, with where each value came from.
+--- The effective settings for one repository: each string setting carries the scope it came
+--- from, while `setup_commands` resolves through those same scopes without one.
 export type Effective = {
 	base_branch: string,
 	base_branch_source: string,
+	setup_commands: { string },
+	setup_commands_source: string,
 	location: string,
 	location_source: string,
 }
 
 local KV_KEY = "config"
 local REPO_CONFIG_FILE = ".tern/workspace-config.json"
+
+config.MAX_SETUP_COMMANDS = 32
 
 config.DEFAULTS = {
 	base_branch = "",
@@ -41,6 +47,39 @@ local function nonempty_string(value: any): string?
 		end
 	end
 	return nil
+end
+
+--- A command without its trailing `;` runs: entries join into one `; `-separated line, where
+--- `;;` is a syntax error the shell reports before running any of it.
+local function strip_trailing_semicolons(command: string): string
+	local stripped = string.gsub(command, "%;[%s;]*$", "")
+	return trim_whitespace(stripped)
+end
+
+--- One scope's configured setup commands: a single command string, or an array of them.
+--- `nil` when that scope says nothing, so the next one applies; an empty list is an override
+--- that means "run nothing here".
+local function setup_command_list(value: any): { string }?
+	if type(value) == "string" then
+		local one = strip_trailing_semicolons(value)
+		if one == "" then
+			return {}
+		end
+		return { one }
+	end
+	if type(value) ~= "table" then
+		return nil
+	end
+	local commands: { string } = {}
+	for _, entry in ipairs(value) do
+		if type(entry) == "string" then
+			local command = strip_trailing_semicolons(entry)
+			if command ~= "" and #commands < config.MAX_SETUP_COMMANDS then
+				table.insert(commands, command)
+			end
+		end
+	end
+	return commands
 end
 
 function config.trim_path(path: string): string
@@ -288,9 +327,31 @@ function config.load_for_repo(repo_root: string?): Effective
 		location_source = config.SOURCE_GLOBAL
 	end
 
+	local global_commands = setup_command_list(raw.setup_commands)
+	local entry_commands = if entry ~= nil then setup_command_list(entry.setup_commands) else nil
+	local file_commands = if file ~= nil then setup_command_list(file.setup_commands) else nil
+
+	local setup_commands: { string }
+	local setup_commands_source: string
+	if entry_commands ~= nil then
+		setup_commands = entry_commands
+		setup_commands_source = config.SOURCE_REPO
+	elseif file_commands ~= nil then
+		setup_commands = file_commands
+		setup_commands_source = config.SOURCE_REPO_FILE
+	elseif global_commands ~= nil then
+		setup_commands = global_commands
+		setup_commands_source = config.SOURCE_GLOBAL
+	else
+		setup_commands = {}
+		setup_commands_source = config.SOURCE_AUTO
+	end
+
 	return {
 		base_branch = base_branch,
 		base_branch_source = base_source,
+		setup_commands = setup_commands,
+		setup_commands_source = setup_commands_source,
 		location = location,
 		location_source = location_source,
 	}
@@ -301,6 +362,7 @@ function config.load_global(): Config
 	local raw = read_raw()
 	return {
 		base_branch = nonempty_string(raw.base_branch) or "",
+		setup_commands = setup_command_list(raw.setup_commands) or {},
 		location = nonempty_string(raw.location) or config.DEFAULTS.location,
 	}
 end
@@ -340,24 +402,71 @@ function config.set_repo_base_branch(repo_root: string, branch: string): ()
 	write_raw(raw)
 end
 
---- Drops everything this repository stores; the shared settings apply again.
-function config.clear_repo_override(repo_root: string): ()
+--- Whether this repository stores a base branch of its own.
+function config.repo_base_branch_override(repo_root: string): boolean
+	local entry = repo_entry(read_raw(), repo_root)
+	return entry ~= nil and entry.base_branch ~= nil
+end
+
+--- Whether this repository stores a setup-command list of its own.
+function config.repo_setup_commands_override(repo_root: string): boolean
+	local entry = repo_entry(read_raw(), repo_root)
+	return entry ~= nil and entry.setup_commands ~= nil
+end
+
+--- Drops one key of this repository's stored entry, keeping its other settings.
+local function clear_repo_key(repo_root: string, key: string): ()
 	local raw = read_raw()
 	local repos = raw.repos
 	if type(repos) ~= "table" then
 		return
 	end
-	repos[config.repo_key(repo_root)] = nil
+	local entry = repos[config.repo_key(repo_root)]
+	if type(entry) ~= "table" then
+		return
+	end
+	entry[key] = nil
+	if next(entry) == nil then
+		repos[config.repo_key(repo_root)] = nil
+	end
 	if next(repos) == nil then
 		raw.repos = nil
 	end
 	write_raw(raw)
 end
 
---- Whether this repository has a stored override of its own.
-function config.has_repo_override(repo_root: string): boolean
-	local entry = repo_entry(read_raw(), repo_root)
-	return entry ~= nil
+--- Drops this repository's own base branch; the next scope applies again.
+function config.clear_repo_base_branch(repo_root: string): ()
+	clear_repo_key(repo_root, "base_branch")
+end
+
+--- Drops this repository's own setup commands; the next scope applies again.
+function config.clear_repo_setup_commands(repo_root: string): ()
+	clear_repo_key(repo_root, "setup_commands")
+end
+
+--- Sets this repository's own setup commands (an empty list means "run nothing here").
+function config.set_repo_setup_commands(repo_root: string, commands: { string }): ()
+	local raw = read_raw()
+	local repos = if type(raw.repos) == "table" then raw.repos else {}
+	local key = config.repo_key(repo_root)
+	local entry: { [string]: any } = if type(repos[key]) == "table" then repos[key] else {}
+	entry.setup_commands = setup_command_list(commands) or {}
+	repos[key] = entry
+	raw.repos = repos
+	write_raw(raw)
+end
+
+--- Sets the setup commands shared by every repository (an empty list clears the key).
+function config.set_global_setup_commands(commands: { string }): ()
+	local raw = read_raw()
+	local list = setup_command_list(commands) or {}
+	if next(list) == nil then
+		raw.setup_commands = nil
+	else
+		raw.setup_commands = list
+	end
+	write_raw(raw)
 end
 
 --- Drops the shared settings and every repository's overrides.

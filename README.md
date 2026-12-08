@@ -41,7 +41,7 @@ Everything lives in one palette group, `Workspaces`:
 | Create workspace | `ctrl+alt+shift+w` | Asks for a name, makes the worktree, opens the session |
 | Delete workspace | | Asks which workspace, confirms, then removes it |
 | Switch workspace | | Lists known workspaces and shows the chosen one |
-| Configure workspace settings | | Edits the base branch and the workspace location |
+| Configure workspace settings | | Edits the base branch, the setup commands and the workspace location |
 
 Three more places run the same flows:
 
@@ -72,6 +72,7 @@ exposes text and segments for tabs, not per-tab controls.
    records the workspace either way: a session that fails to open still leaves
    the worktree recorded, so it can be switched to or deleted, with the reason in
    the toast. A name already in use gets a ` (2)` suffix.
+5. It types the configured setup commands into the new session's shell, as one line.
 
 The branch name is checked against git's ref rules before anything runs, and the
 directory must not already exist. When the computed directory is already a
@@ -91,11 +92,13 @@ repository the focused pane is in and offers both scopes.
 | --- | --- | --- |
 | Base branch | this repo, then all repos | Branch or ref the new worktree branches from |
 | Workspace location | this repo, then all repos | Directory the worktrees are made under |
+| Setup commands | this repo, then all repos | Shell lines typed into the new workspace's session |
 
 The base branch of one repository wins over the value shared by all of them, so a
 single repository can follow `develop` while everything else uses `main`.
-Clearing a repository's value removes its override, and the next scope down
-applies again. Setting it to an empty string stores an override that means
+Clearing a value this repository stores removes just that setting's override —
+the repository's other settings stay — and the next scope down applies again.
+Setting it to an empty string stores an override that means
 auto-detect for that repository, whatever the other scopes name. An empty value
 for all repositories means auto-detect everywhere: `origin/HEAD`, then `main`,
 then `master`, then `HEAD`. Auto-detect reports an error for a repository with no
@@ -105,12 +108,38 @@ The location accepts `~`, an absolute path, or a path relative to the repository
 root, and defaults to `~/workspaces`. The worktree goes to
 `<location>/<repo-name>/<branch>`, with each `/` in the branch replaced by `-`.
 
+### Setup commands
+
+`setup_commands` runs shell commands in the new workspace's own session, so a
+command that fails cannot fail the creation the way a git hook can: the list is
+typed into that session's shell as one line, which the shell parses whole before
+running any of it.
+
+```json
+{ "setup_commands": ["pnpm install", "cp ../api/.env .env"] }
+```
+
+A single string is one command. Each entry has to be a complete shell line: the
+entries are joined with `; `, so a trailing `#` comment would swallow the ones
+after it, while `&&` inside one entry skips that entry's own remaining steps when
+one fails. A trailing `;` on an entry is dropped, since the join would make `;;`
+otherwise. They run once, when the plugin creates the workspace; switching to a
+workspace whose session was closed does not run them again. They write into the
+worktree, so they leave it dirty, and deleting it then asks for the `--force`
+confirmation.
+
+`Configure workspace settings` edits the list for this repository or for every
+repository: it lists the lines, `Add command` appends one, picking a line edits
+it, `Remove a command` drops one, and `Clear these commands` removes the override
+so the next scope applies. A list holds at most 32 lines. For defaults committed
+with the repository, write the JSON instead:
+
 ### Per-repository file
 
 A repository can commit its own defaults in `.tern/workspace-config.json`:
 
 ```json
-{ "base_branch": "develop", "location": "../.worktrees" }
+{ "base_branch": "develop", "location": "../.worktrees", "setup_commands": ["pnpm install"] }
 ```
 
 It sits below the stored setting for that repository and above the setting shared
@@ -127,6 +156,7 @@ is `~/Library/Application Support/Tern/plugin-data/workspace/kv.json`:
   "config": {
     "base_branch": "main",
     "location": "~/workspaces",
+    "setup_commands": ["pnpm install"],
     "repos": { "/Users/me/src/api": { "base_branch": "develop" } }
   },
   "workspaces": {
