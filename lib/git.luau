@@ -6,6 +6,22 @@ local git = {}
 
 local GIT_TIMEOUT_MS = 30000
 
+--- Runs a git command; a spawn failure (no `git` on PATH, iOS) raises instead of producing a
+--- result, so it is turned into one here and every caller keeps using its `(value, err, cx)` shape.
+local function run_git(argv: { string }, cb: (result: ProcessResult, cx: WindowCx?) -> ()): ()
+	local ok, spawn_err = pcall(function()
+		tern.process.run(argv, { timeout_ms = GIT_TIMEOUT_MS }, cb)
+	end)
+	if ok then
+		return
+	end
+	local message = "git could not be started: " .. tostring(spawn_err)
+	tern.log.warn("workspace: git spawn failed", message)
+	tern.timer(0, function(cx)
+		cb({ status = -1, stdout = "", stderr = message, timed_out = false }, cx)
+	end)
+end
+
 local function trim(s: string): string
 	local out = string.gsub(s, "^%s*(.-)%s*$", "%1")
 	return out
@@ -16,13 +32,26 @@ local function first_line(s: string): string
 	return trim(line or "")
 end
 
+--- The first line git marked as an error: `worktree add` writes progress lines ("Preparing
+--- worktree …") to stderr before the `fatal:` line that says why it failed, and callers show the
+--- user one line.
+local function error_line(s: string): string?
+	for line in string.gmatch(s, "[^\r\n]+") do
+		local trimmed = trim(line)
+		if string.match(trimmed, "^fatal:") ~= nil or string.match(trimmed, "^error:") ~= nil then
+			return trimmed
+		end
+	end
+	return nil
+end
+
 local function error_message(result: ProcessResult, fallback: string): string
 	if result.timed_out then
 		return "git command timed out"
 	end
 	local err = trim(result.stderr)
 	if err ~= "" then
-		return first_line(err)
+		return error_line(err) or first_line(err)
 	end
 	local out = trim(result.stdout)
 	if out ~= "" then
@@ -31,11 +60,19 @@ local function error_message(result: ProcessResult, fallback: string): string
 	return fallback
 end
 
+--- Why `git worktree add` failed, in the user's terms: a timeout leaves a half-made worktree
+--- behind, so it says that rather than a bare "timed out".
+local function worktree_error(result: ProcessResult, worktree_path: string): string
+	if result.timed_out then
+		return "git timed out; " .. worktree_path .. " may be half-made — remove it and try again"
+	end
+	return error_message(result, "git worktree add failed")
+end
+
 --- Resolves the main repository root (even if `cwd` is inside a linked worktree).
 function git.resolve_repo_root(cwd: string, cb: (repo_root: string?, err: string?, cx: WindowCx?) -> ()): ()
-	tern.process.run(
+	run_git(
 		{ "git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel" },
-		{ timeout_ms = GIT_TIMEOUT_MS },
 		function(result, cx)
 			if result.status ~= 0 then
 				cb(nil, error_message(result, "Not a git repository"), cx)
@@ -74,9 +111,8 @@ function git.resolve_repo_root(cwd: string, cb: (repo_root: string?, err: string
 end
 
 local function verify_ref(repo_root: string, ref: string, cb: (ok: boolean, cx: WindowCx?) -> ()): ()
-	tern.process.run(
+	run_git(
 		{ "git", "-C", repo_root, "rev-parse", "--verify", "--quiet", ref .. "^{commit}" },
-		{ timeout_ms = GIT_TIMEOUT_MS },
 		function(result, cx)
 			cb(result.status == 0, cx)
 		end
@@ -102,9 +138,8 @@ function git.resolve_base_branch(
 	end
 
 	-- Auto-detect: origin/HEAD -> main -> master -> HEAD
-	tern.process.run(
+	run_git(
 		{ "git", "-C", repo_root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD" },
-		{ timeout_ms = GIT_TIMEOUT_MS },
 		function(result, _cx)
 			if result.status == 0 then
 				local remote_ref = first_line(result.stdout)
@@ -166,9 +201,8 @@ function git.create_worktree(
 		end
 	end
 
-	tern.process.run(
+	run_git(
 		{ "git", "-C", repo_root, "show-ref", "--verify", "--quiet", "refs/heads/" .. branch },
-		{ timeout_ms = GIT_TIMEOUT_MS },
 		function(ref_res, _cx)
 			local argv: { string }
 			if ref_res.status == 0 then
@@ -176,11 +210,17 @@ function git.create_worktree(
 			else
 				argv = { "git", "-C", repo_root, "worktree", "add", "-b", branch, worktree_path, base_branch }
 			end
-			tern.process.run(argv, { timeout_ms = GIT_TIMEOUT_MS }, function(add_res, cx2)
+			run_git(argv, function(add_res, cx2)
 				if add_res.status == 0 then
 					cb(true, nil, cx2)
 				else
-					cb(false, error_message(add_res, "git worktree add failed"), cx2)
+					tern.log.warn(
+						"workspace: git worktree add failed",
+						worktree_path,
+						tostring(add_res.status),
+						trim(add_res.stderr)
+					)
+					cb(false, worktree_error(add_res, worktree_path), cx2)
 				end
 			end)
 		end
@@ -195,9 +235,8 @@ function git.remove_worktree(
 	cb: (ok: boolean, err: string?, is_dirty: boolean, cx: WindowCx?) -> ()
 ): ()
 	if not tern.fs.exists(worktree_path) then
-		tern.process.run(
+		run_git(
 			{ "git", "-C", repo_root, "worktree", "prune" },
-			{ timeout_ms = GIT_TIMEOUT_MS },
 			function(_res, cx)
 				cb(true, nil, false, cx)
 			end
@@ -211,7 +250,7 @@ function git.remove_worktree(
 	end
 	table.insert(argv, worktree_path)
 
-	tern.process.run(argv, { timeout_ms = GIT_TIMEOUT_MS }, function(res, cx)
+	run_git(argv, function(res, cx)
 		if res.status == 0 then
 			cb(true, nil, false, cx)
 			return
@@ -234,9 +273,8 @@ function git.delete_branch(
 	cb: (ok: boolean, err: string?, cx: WindowCx?) -> ()
 ): ()
 	local flag = if force then "-D" else "-d"
-	tern.process.run(
+	run_git(
 		{ "git", "-C", repo_root, "branch", flag, branch },
-		{ timeout_ms = GIT_TIMEOUT_MS },
 		function(res, cx)
 			if res.status == 0 then
 				cb(true, nil, cx)

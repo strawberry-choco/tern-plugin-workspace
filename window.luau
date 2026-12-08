@@ -11,6 +11,18 @@ local MAX_CARD_WORKSPACES = 30
 
 local active_workspace: WorkspaceRecord? = nil
 
+-- The branch a create flow is making a worktree for, while `git worktree add` runs: that call is
+-- the one step of the flow slow enough to notice, and chrome is the only surface a window half has.
+local creating_branch: string? = nil
+
+local function set_creating(branch: string?): ()
+	if creating_branch == branch then
+		return
+	end
+	creating_branch = branch
+	tern.chrome.refresh()
+end
+
 local function clip(s: string, max_len: number): string
 	if #s <= max_len then
 		return s
@@ -127,13 +139,31 @@ local function open_or_switch_workspace(cx: WindowCx, rec: WorkspaceRecord): ()
 		return
 	end
 	local session_name = unique_session_name(cx, rec.session_name)
-	local created = cx.sessions:create({
-		name = session_name,
-		cwd = rec.path,
-	})
+	local ok_session, created_or_err = pcall(function()
+		return cx.sessions:create({
+			name = session_name,
+			cwd = rec.path,
+		})
+	end)
+	local created: ManagedSession? = if ok_session then created_or_err else nil
+	if created == nil then
+		tern.log.warn("workspace: session create failed", rec.path, tostring(created_or_err))
+		cx:toast("error", "Could not open the workspace's session", tostring(created_or_err))
+		return
+	end
 	store.bind_session(rec.id, created.id, created.name)
 	active_workspace = store.get(rec.id)
 	tern.chrome.refresh()
+end
+
+--- The second line of a base-branch failure: git's or the plugin's own reason, plus the scope that
+--- named the branch, since that setting is the one the user has to change.
+local function base_branch_detail(effective: config.Effective, err: string?): string
+	local detail = err or "Check workspace settings"
+	if effective.base_branch == "" then
+		return detail
+	end
+	return detail .. " · base branch from " .. effective.base_branch_source
 end
 
 -- Create workspace flow:
@@ -204,7 +234,11 @@ local function start_create_flow(cx: WindowCx, start_dir: string?): ()
 					open_or_switch_workspace(cx2, existing_rec)
 					cx2:toast("info", "Switched to existing workspace", existing_rec.name)
 				else
-					cx2:toast("error", "Workspace path already exists", worktree_path)
+					cx2:toast(
+						"error",
+						"Workspace path already exists",
+						worktree_path .. " · change the Workspace location setting (" .. effective_cfg.location_source .. ")"
+					)
 				end
 				return
 			end
@@ -214,14 +248,17 @@ local function start_create_flow(cx: WindowCx, start_dir: string?): ()
 					return
 				end
 				if base_branch == nil then
-					cx3:toast("error", "Could not resolve base branch", base_err or "Check workspace settings")
+					cx3:toast("error", "Could not resolve base branch", base_branch_detail(effective_cfg, base_err))
 					return
 				end
 
+				set_creating(branch_name)
 				git.create_worktree(repo_root, worktree_path, branch_name, base_branch, function(ok, add_err, cx4)
 					if cx4 == nil then
+						creating_branch = nil
 						return
 					end
+					set_creating(nil)
 					if not ok then
 						cx4:toast("error", "Failed to create workspace", add_err or worktree_path)
 						return
@@ -229,10 +266,21 @@ local function start_create_flow(cx: WindowCx, start_dir: string?): ()
 
 					local desired_name = repo_name .. "/" .. branch_name
 					local session_name = unique_session_name(cx4, desired_name)
-					local session = cx4.sessions:create({
-						name = session_name,
-						cwd = worktree_path,
-					})
+					-- The worktree exists by now, so a session that fails must not cost the record: it is
+					-- written either way, keeping the workspace switchable by name and deletable.
+					local ok_session, session_or_err = pcall(function()
+						return cx4.sessions:create({
+							name = session_name,
+							cwd = worktree_path,
+						})
+					end)
+					local session: ManagedSession? = if ok_session then session_or_err else nil
+					local bound_name = session_name
+					local bound_id: number? = nil
+					if session ~= nil then
+						bound_name = session.name
+						bound_id = session.id
+					end
 
 					local rec: WorkspaceRecord = {
 						id = tern.sha256(worktree_path):sub(1, 16),
@@ -242,13 +290,33 @@ local function start_create_flow(cx: WindowCx, start_dir: string?): ()
 						repo_root = repo_root,
 						repo_name = repo_name,
 						base_branch = base_branch,
-						session_name = session.name,
-						session_id = session.id,
+						session_name = bound_name,
+						session_id = bound_id,
 						created_at = math.floor(tern.now()),
 					}
-					store.upsert(rec)
+					local persist_ok, persist_err = pcall(function()
+						store.upsert(rec)
+					end)
+					if not persist_ok then
+						tern.log.warn("workspace: could not store the record", worktree_path, tostring(persist_err))
+						cx4:toast(
+							"error",
+							"Workspace created but not recorded",
+							tostring(persist_err) .. " · the directory " .. worktree_path .. " exists"
+						)
+						return
+					end
 					active_workspace = rec
 					tern.chrome.refresh()
+					if session == nil then
+						tern.log.warn("workspace: session create failed", worktree_path, tostring(session_or_err))
+						cx4:toast(
+							"error",
+							"Workspace created, its session did not open",
+							tostring(session_or_err) .. " · switch to the workspace again to retry"
+						)
+						return
+					end
 					cx4:toast("success", "Workspace created", branch_name .. " → " .. worktree_path)
 				end)
 			end)
@@ -688,6 +756,13 @@ tern.chrome.status(function(pane)
 			command = "plugin.workspace.create",
 		},
 	}
+	if creating_branch ~= nil then
+		table.insert(segments, {
+			text = "Creating " .. clip(creating_branch, 32),
+			icon = "branch",
+			tone = "accent",
+		})
+	end
 	if ws ~= nil then
 		table.insert(segments, {
 			text = ws.name,
@@ -746,7 +821,9 @@ tern.chrome.widget(WIDGET_ID, {
 		end
 
 		local text: string
-		if ws ~= nil then
+		if creating_branch ~= nil then
+			text = "Creating " .. clip(creating_branch, 24) .. "…"
+		elseif ws ~= nil then
 			text = ws.name
 		elseif #all > 0 then
 			text = "Workspaces (" .. tostring(#all) .. ")"
@@ -756,8 +833,8 @@ tern.chrome.widget(WIDGET_ID, {
 
 		return {
 			text = text,
-			icon = if ws ~= nil then "tree" else "folder-plus",
-			tone = if ws ~= nil then "accent" else nil,
+			icon = if creating_branch ~= nil then "branch" elseif ws ~= nil then "tree" else "folder-plus",
+			tone = if creating_branch ~= nil or ws ~= nil then "accent" else nil,
 			title = "Click to create a workspace; hover to manage workspaces",
 			command = "plugin.workspace.create",
 			card = card,

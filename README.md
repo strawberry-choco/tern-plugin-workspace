@@ -69,11 +69,16 @@ exposes text and segments for tabs, not per-tab controls.
 3. It builds the worktree with `git worktree add`, using the existing branch when
    one has that name and `-b` against the base branch when it does not.
 4. It creates a Tern session named `<repo>/<branch>` in the new directory and
-   records the workspace. A name already in use gets a ` (2)` suffix.
+   records the workspace either way: a session that fails to open still leaves
+   the worktree recorded, so it can be switched to or deleted, with the reason in
+   the toast. A name already in use gets a ` (2)` suffix.
 
 The branch name is checked against git's ref rules before anything runs, and the
 directory must not already exist. When the computed directory is already a
 recorded workspace, the command switches to it instead of failing.
+
+While `git worktree add` runs, the status segment and the widget show
+`Creating <branch>`, since that call is the flow's only slow step.
 
 ## Settings
 
@@ -188,11 +193,13 @@ opening a window and reading the log rather than by `tern plugin list`.
 ## Limits
 
 - Desktop only. On iOS the create command stops with a toast.
+- `git` must be on `PATH`. A `git` that cannot be started stops creation with an
+  error toast naming it, before anything is made.
 - Local disk only. The window runs on the machine you are sitting at, so a pane
   on a remote host reports a remote directory and the worktree is made from the
   same path on the local machine.
 - The base branch must exist in the repository; a configured branch that does not
-  is reported instead of falling back.
+  is reported, with the scope that named it, instead of falling back.
 - Records point at a path. Moving or renaming a worktree by hand leaves the
   record stale: the session can still be opened, and delete prunes the missing
   worktree from git's list.
