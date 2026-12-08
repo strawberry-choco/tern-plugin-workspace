@@ -1,0 +1,198 @@
+# Workspaces for Tern
+
+A Tern plugin that makes a git worktree for a new branch and opens it as its own
+Tern session, so each piece of work gets one session and one directory. Deleting
+the workspace closes the session and removes the directory from the same menu.
+
+The plugin has no host half. It runs in each Tern window, shells out to `git`
+with `tern.process.run`, and keeps its data in Tern's own key/value store for the
+plugin. Everything it shows is Tern chrome: palette commands, status segments,
+the widget bar, and a button in the Files pane.
+
+Requirements: Tern on macOS, Linux or Windows, and `git` on `PATH`.
+
+## Install
+
+Link a working copy, so Tern loads it from the checkout and picks up edits on
+reload:
+
+```sh
+tern plugin link "$PWD"
+```
+
+Or install a copy from a git URL once the repository is hosted:
+
+```sh
+tern plugin install <git-url>
+```
+
+Check the result with `tern plugin list`. A package problem is reported there,
+but `ready` only means `plugin.toml` parsed and `window.luau` was found: Luau
+errors happen when a window loads the entry. After a reload, a failing window
+half shows a toast and a `tern::plugin` line in the log
+(`STENCIL_LOG=warn,tern::plugin=debug`).
+
+## Use
+
+Everything lives in one palette group, `Workspaces`:
+
+| Command | Key | What it does |
+| --- | --- | --- |
+| Create workspace | `ctrl+alt+shift+w` | Asks for a name, makes the worktree, opens the session |
+| Delete workspace | | Asks which workspace, confirms, then removes it |
+| Switch workspace | | Lists known workspaces and shows the chosen one |
+| Configure workspace settings | | Edits the base branch and the workspace location |
+
+Three more places run the same flows:
+
+- The Files pane header has a `folder-plus` button that creates a workspace from
+  the folder the pane shows.
+- Status segments show `Workspace` with a plus icon everywhere, and add the
+  workspace's branch name plus a `Delete` segment with a trash icon on a
+  workspace session. They appear in the `Plugin segments` widget, which needs
+  the status line on (Palette › Show status line) and that widget added
+  (Palette › Edit widgets…).
+- The widget bar offers `workspace/workspaces`, which shows the current
+  workspace, creates one when clicked, and lists known workspaces with `Open` and
+  `Delete` buttons in its hover card. Add it from Palette › Edit widgets….
+
+The widget is what stands in for a button on Tern's tab bar: the plugin API
+exposes text and segments for tabs, not per-tab controls.
+
+## Creating a workspace
+
+1. The plugin resolves the git repository from the focused pane's directory, and
+   finds the main repository root even when that directory is a subdirectory or
+   another linked worktree.
+2. It asks for a workspace and branch name, and shows the base branch it will use
+   and where that setting came from (`develop · this repo`).
+3. It builds the worktree with `git worktree add`, using the existing branch when
+   one has that name and `-b` against the base branch when it does not.
+4. It creates a Tern session named `<repo>/<branch>` in the new directory and
+   records the workspace. A name already in use gets a ` (2)` suffix.
+
+The branch name is checked against git's ref rules before anything runs, and the
+directory must not already exist. When the computed directory is already a
+recorded workspace, the command switches to it instead of failing.
+
+## Settings
+
+Settings are read from the plugin's own store, not from Tern's Settings window:
+a plugin manifest takes no settings keys, and `cx.settings:set` rejects keys Tern
+does not know. Edit them with `Configure workspace settings`, which resolves the
+repository the focused pane is in and offers both scopes.
+
+| Setting | Scope | Meaning |
+| --- | --- | --- |
+| Base branch | this repo, then all repos | Branch or ref the new worktree branches from |
+| Workspace location | this repo, then all repos | Directory the worktrees are made under |
+
+The base branch of one repository wins over the value shared by all of them, so a
+single repository can follow `develop` while everything else uses `main`.
+Clearing a repository's value removes its override, and the next scope down
+applies again. Setting it to an empty string stores an override that means
+auto-detect for that repository, whatever the other scopes name. An empty value
+for all repositories means auto-detect everywhere: `origin/HEAD`, then `main`,
+then `master`, then `HEAD`. Auto-detect reports an error for a repository with no
+commits.
+
+The location accepts `~`, an absolute path, or a path relative to the repository
+root, and defaults to `~/workspaces`. The worktree goes to
+`<location>/<repo-name>/<branch>`, with each `/` in the branch replaced by `-`.
+
+### Per-repository file
+
+A repository can commit its own defaults in `.tern/workspace-config.json`:
+
+```json
+{ "base_branch": "develop", "location": "../.worktrees" }
+```
+
+It sits below the stored setting for that repository and above the setting shared
+by all repositories, so a value set from the palette overrides it, and a
+repository without a file falls through to the shared value.
+
+### Where the values live
+
+`tern.kv` keeps them in `<state>/plugin-data/workspace/kv.json`, which on macOS
+is `~/Library/Application Support/Tern/plugin-data/workspace/kv.json`:
+
+```json
+{
+  "config": {
+    "base_branch": "main",
+    "location": "~/workspaces",
+    "repos": { "/Users/me/src/api": { "base_branch": "develop" } }
+  },
+  "workspaces": {
+    "9f2c4b7a1d8e3506": {
+      "id": "9f2c4b7a1d8e3506",
+      "name": "feat/auth",
+      "branch": "feat/auth",
+      "path": "/Users/me/workspaces/api/feat-auth",
+      "repo_root": "/Users/me/src/api",
+      "repo_name": "api",
+      "base_branch": "develop",
+      "session_name": "api/feat/auth",
+      "session_id": 3,
+      "created_at": 42
+    }
+  }
+}
+```
+
+Repository keys are `git rev-parse` roots, so a subdirectory and every linked
+worktree of one repository share an entry. Workspace records are keyed by the
+first 16 hex digits of the SHA-256 of the worktree path. `created_at` orders the
+list from newest to oldest, and it comes from Tern's monotonic clock, so its
+absolute value means nothing. Hand edits take effect at the next read.
+
+## Deleting a workspace
+
+Delete asks first, and the first item in the list is Cancel:
+
+| Choice | Effect |
+| --- | --- |
+| Cancel | Nothing is touched |
+| Delete workspace and session, keep branch | Removes the worktree, closes the session, keeps the git branch |
+| Delete workspace, session and branch | The above, then `git branch -D` |
+
+A worktree with uncommitted changes makes `git worktree remove` refuse, and the
+plugin then asks once more, naming the directory, before running it with
+`--force`, which discards those changes. A branch that git will not delete
+leaves the worktree and the session gone and reports the reason in the toast.
+
+## Files
+
+| Path | Contents |
+| --- | --- |
+| `plugin.toml` | Manifest: id `workspace`, window entry, one style sheet |
+| `window.luau` | Commands, chrome registration, the create/delete/switch/configure flows |
+| `lib/config.luau` | Settings, path and branch validation, worktree path resolution |
+| `lib/store.luau` | Workspace records, with an in-memory copy for the chrome formatters |
+| `lib/git.luau` | `git` calls: repo root, base branch, worktree add/remove/prune, branch delete |
+| `workspace.css` | Styles the status segments and the Files pane button |
+
+## Development
+
+Regenerate the type definitions for luau-lsp (the file is gitignored):
+
+```sh
+tern plugin types .
+```
+
+Then reload with Palette › Reload plugins, or `tern plugin reload`. The window
+half runs only inside a window, so a change to `window.luau` is checked by
+opening a window and reading the log rather than by `tern plugin list`.
+
+## Limits
+
+- Desktop only. On iOS the create command stops with a toast.
+- Local disk only. The window runs on the machine you are sitting at, so a pane
+  on a remote host reports a remote directory and the worktree is made from the
+  same path on the local machine.
+- The base branch must exist in the repository; a configured branch that does not
+  is reported instead of falling back.
+- Records point at a path. Moving or renaming a worktree by hand leaves the
+  record stale: the session can still be opened, and delete prunes the missing
+  worktree from git's list.

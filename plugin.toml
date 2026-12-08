@@ -1,0 +1,8 @@
+schema = 1
+id = "workspace"
+name = "Workspaces"
+version = "0.1.0"
+description = "Create and manage git worktree workspaces as Tern sessions."
+icon = "tree"
+window = "window.luau"
+styles = ["workspace.css"]

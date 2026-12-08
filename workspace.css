@@ -1,0 +1,16 @@
+#statusline .sl-plugin[data-plugin='workspace'] {
+	padding: 0 6px;
+	border-radius: 4px;
+}
+
+#statusline .sl-plugin[data-plugin='workspace'][data-tone='accent'] {
+	font-weight: 500;
+}
+
+#statusline .sl-plugin[data-plugin='workspace'][data-tone='error'] {
+	color: var(--bad);
+}
+
+.ft-head .ft-plugin[data-plugin='workspace'] {
+	color: var(--t2);
+}
