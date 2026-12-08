@@ -1,0 +1,108 @@
+# Repository Guidelines
+
+## Project Overview
+
+Tern plugin (`id = "workspace"`, name `Workspaces`) that creates a git worktree for a new branch and opens it as its own Tern session. Window-half only: no host half, no server, no build step. It shells out to `git` through `tern.process.run` and persists everything in Tern's plugin key/value store, `tern.kv`.
+
+Source is **Luau** (`.luau`) with Roblox-style type syntax: `--!strict` headers, `export type`, `local x: T? = nil`, if-expressions (`local s = if a then b else c`), `+=`.
+
+## Architecture & Data Flow
+
+Three pure-ish modules under `lib/` plus one window entry that wires them to Tern chrome.
+
+```mermaid
+flowchart LR
+  Tern[tern.command / files.button / chrome.status / chrome.widget / tern.on] --> W[window.luau]
+  W -->|require| C[lib/config]
+  W -->|require| G[lib/git]
+  W -->|require| S[lib/store]
+  C -->|tern.kv "config"| KV[(kv.json)]
+  S -->|tern.kv "workspaces"| KV
+  C -->|reads| RC[".tern/workspace-config.json"]
+  G -->|tern.process.run| Git[git CLI]
+  W -->|cx:toast / cx:prompt / cx:pick| UI[Tern UI]
+```
+
+- **`window.luau`** owns everything with a Tern handle: command registration, chrome renderers, session lifecycle listeners, and the create/delete/switch/configure flows. No git logic lives here beyond calling `lib/git`.
+- **`lib/config.luau`** resolves settings and paths: KV `config` table > per-repo `.tern/workspace-config.json` > all-repos KV value > defaults. Also does path math (`trim_path`, `basename`, `dirname`, `normalize_path`, `is_path_inside`) and git ref-name validation.
+- **`lib/git.luau`** is the only place that spawns processes: repo root, base-branch resolution, `worktree add/remove/prune`, `branch -d/-D`. All calls go through `tern.process.run` with `GIT_TIMEOUT_MS = 30000`.
+- **`lib/store.luau`** holds workspace records in an in-memory mirror (`records`, `loaded`) so chrome renderers never touch disk, and writes the whole table back to KV `workspaces` on every mutation. `store.reload()` rebuilds the mirror after a hand edit.
+- **`window.luau` keeps one piece of state**: `active_workspace` (module-level), resynced by `sync_current_session(cx)` on `window_start`, `focus`, `tab_created`/`tab_closed`, `pane_created`/`pane_closed`, `cwd`, and `session_ended`. A chrome refresh (`tern.chrome.refresh()`) is issued only when the active workspace id changes.
+- **Identity**: workspace `id` = first 16 hex chars of `tern.sha256(worktree_path)`; repo keys = `config.trim_path(repo_root)` from `git rev-parse --git-common-dir --show-toplevel`, so subdirectories and linked worktrees of one repo share a settings entry.
+
+Create flow, in order: iOS guard → focused pane cwd → `resolve_repo_root` → `prompt` name → validate branch → resolve worktree path (existing recorded workspace at that path switches instead of failing) → `resolve_base_branch` → `create_worktree` → `sessions:create` with a de-duplicated name → `store.upsert` → `chrome.refresh` → toast.
+
+## Key Directories
+
+```
+plugin.toml         Manifest: id, window entry, stylesheet. No settings keys (Tern rejects unknown keys).
+window.luau         Entry: commands, chrome, flows, listeners. 826 lines.
+lib/config.luau     Settings precedence, path helpers, branch validation/slug.
+lib/git.luau        All git subprocesses; callback-style, no window handles.
+lib/store.luau      Workspace records + in-memory mirror + KV persistence.
+workspace.css       Styles status segments and the Files pane button.
+```
+`.agents/skills/` (61 skills), `.claude/skills/` (61 symlinks into `.agents/skills/`), and `skills-lock.json` are local third-party agent tooling: untracked, with `.agents` and `.claude` ignored via `.git/info/exclude` (skills-lock.json is merely untracked). Never edit, reference, or commit them.
+
+## Development Commands
+
+```sh
+tern plugin link "$PWD"      # load this checkout; picks up edits on reload
+tern plugin list             # manifest parsed + window.luau found; NOT a Luau check
+tern plugin types .          # regenerate gitignored tern.d.luau for luau-lsp
+tern plugin reload           # or Palette > Reload plugins
+STENCIL_LOG=warn,tern::plugin=debug   # surface window load/runtime errors
+```
+
+There is no `package.json`, Makefile, CI config, linter, formatter, or test runner. `tern plugin list` is the only automated check, and it does not parse Luau: a change to `window.luau` is verified by reloading and reading the window log (and the failure toast). Run `tern plugin types .` after editing so `luau-lsp` sees current host types.
+
+Debug state lives in `<state>/plugin-data/workspace/kv.json` (`~/Library/Application Support/Tern/plugin-data/workspace/kv.json` on macOS); it is JSON and hand edits take effect on the next read.
+
+## Code Conventions & Common Patterns
+
+- **Errors are values, not exceptions.** Library functions return either `(value, err)` or hand `(value, err, cx)` to a callback; `err` is a user-facing string. `error()`/`assert` are never used. Callers `toast("error", title, err or fallback)`.
+- **Every async step is a callback that receives a fresh context**, and stale contexts must be dropped:
+  ```lua
+  git.resolve_repo_root(cwd, function(repo_root, repo_err, cx1)
+      if cx1 == nil then return end          -- window went away; bailing is the contract
+      ...
+      cx1:prompt({ ... }):next(function(raw, prompt_err, cx2)
+          if cx2 == nil or prompt_err ~= nil or raw == nil then return end
+  ```
+  Keep this shape when adding steps; do not capture the outer `cx`.
+- **`pcall` guards only Tern surfaces known to throw** (`cx.sessions:list`, `cx.sessions:current`, `cx.sessions:close`, `tern.kv.get`, `tern.fs.read`, `tern.json.decode`, `tern.fs.mkdir`). A failed process run is not an exception: check `result.status`, then build the message with `git.error_message`.
+- **Chrome renderers are pure and fast.** `tern.chrome.status`/`tern.chrome.widget` callbacks must read only the in-memory store (`store.list()`, `store.get`) — the store comment cites a 4 ms budget — and return plain tables; they never prompt, run git, or hit the filesystem.
+- **Naming**: snake_case for functions, locals, and record fields (`repo_root`, `session_name`, `base_branch`); SCREAMING_CASE locals for module constants (`WIDGET_ID`, `KV_KEY`, `GIT_TIMEOUT_MS`, `MAX_CARD_WORKSPACES`); types are PascalCase (`WorkspaceRecord`, `Effective`, `PickItem`). Section comments (`-- Commands`, `-- Status bar segments`, `-- Session lifecycle listeners`) separate blocks in `window.luau`.
+- **`cx:prompt`/`cx:pick` return a future**; consume with `:next(fn)` and treat `err ~= nil` or `choice == nil` as cancel. Pick items are `{ id, label, detail?, group?, icon?, current? }`; the destructive pickers (delete, force) list Cancel first and act only on an explicit non-cancel `choice.id`, so an unknown id is a no-op.
+- **Tone/icon/level vocabulary** is a fixed string set: toast levels `"error" | "info" | "success"`; segment/widget tones `"accent" | "muted" | "error" | nil`; icons `"tree" | "trash" | "folder-plus" | "branch" | "sliders" | "folder" | "revert" | "warn" | "x"`.
+- **Command ids are namespaced** as `plugin.workspace.<id>` when referenced from segments or widget text (`plugin.workspace.create`, `.switch`, `.delete`); `tern.command` takes the bare `id`. No call site sets `group`, and the host's documented default is the plugin name, which is where the palette group `Workspaces` comes from — a `group` at a call site would be a second convention.
+- **Settings semantics that are easy to break**: an empty string is a real per-repo override meaning "auto-detect here" (stored, not deleted), while clearing the entry (`clear_repo_override`) falls through to the next scope. `set_global_location` deletes the KV key when the value equals the default. Only base branch has a per-repo setter; location is per-repo only via the repo file or disk edits.
+- **Chrome must be refreshed explicitly** after any change visible to segments/widgets (`tern.chrome.refresh()`); nothing re-renders automatically.
+
+## Important Files
+
+| Path | Role |
+| --- | --- |
+| `plugin.toml` | Manifest; `window = "window.luau"`, `styles = ["workspace.css"]`, no settings keys |
+| `window.luau` | Entry point imported per window: `tern.command` (create/delete/switch/configure), `tern.files.button`, `tern.chrome.status`, `tern.chrome.widget(WIDGET_ID = "workspaces", ...)`, `tern.on("widget_action" | "window_start" | "focus" | "tab_created" | "tab_closed" | "pane_created" | "pane_closed" | "cwd" | "session_ended")` |
+| `lib/config.luau` | `config.DEFAULTS = { location = "~/workspaces" }`, `load_for_repo`, `validate_branch_name`, `resolve_workspace_dir`, `expand_location` |
+| `lib/git.luau` | `resolve_repo_root`, `resolve_base_branch` (auto-detect: `origin/HEAD` → `main` → `master` → `HEAD`), `create_worktree`, `remove_worktree` (returns `is_dirty` by matching stderr), `delete_branch` |
+| `lib/store.luau` | `WorkspaceRecord` type, `reload/upsert/remove/list/get/count/find_by_session/find_by_cwd/bind_session/clear_session`; `upsert` keeps `created_at` above every stored record because `tern.now()` is monotonic per process |
+| `workspace.css` | Only styling; segments and Files pane button |
+| `tern.d.luau` | Generated, gitignored; regenerate with `tern plugin types .` |
+
+## Runtime/Tooling Preferences
+
+- Host is the **`tern` CLI** (`/Applications/Tern.app/Contents/MacOS/tern`, 0.9.45 in this checkout) — there is no Bun/Node/npm toolchain and none is expected.
+- Requires Tern on macOS, Linux, or Windows and `git` on `PATH`. Desktop only: `tern.runtime.os == "ios"` short-circuits the create command with a toast.
+- Local disk only: the window runs on the machine in front of the user, so a pane on a remote host yields a remote path that is used verbatim on the local machine.
+- Never add a second styling or config convention: settings belong in `tern.kv` under keys `config`/`workspaces`, not in Tern's Settings window (the manifest takes no settings keys and `cx.settings:set` rejects unknown keys).
+- Preserve the generated `tern.d.luau` workflow; do not commit it.
+
+## Testing & QA
+
+- No automated tests, no CI, no lint/format config. Do not invent a test harness for a change here; the project's own check is `tern plugin types .` (types parse) followed by reload and log inspection.
+- To verify a change: `tern plugin link "$PWD"` once, edit, run `tern plugin reload` (or Palette › Reload plugins) with `STENCIL_LOG=warn,tern::plugin=debug`, then exercise the command in a window and read the toast/log. `tern plugin list` proves only that the manifest parsed.
+- Since everything is side-effecting on real repositories, QA means driving the flows against a scratch repo: create (new branch and existing branch), a name collision for the session suffix, delete with a clean worktree, delete with a dirty worktree (the second `--force` prompt), and delete with the branch kept vs deleted.
+- Regression-sensitive invariants to re-check by hand: settings precedence in `lib/config.luau:252-297`, empty-string-means-auto-detect, `store.upsert` ordering, `id` = `sha256(path):sub(1,16)`, and that chrome renderers stay disk-free.
+- Documented failure modes worth consulting before debugging (README "Limits"): configured base branch must exist or creation reports an error instead of falling back; a worktree moved by hand leaves a stale record whose session still opens and whose delete prunes the missing worktree.
