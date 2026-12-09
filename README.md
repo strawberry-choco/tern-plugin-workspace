@@ -73,7 +73,10 @@ exposes text and segments for tabs, not per-tab controls.
    records the workspace either way: a session that fails to open still leaves
    the worktree recorded, so it can be switched to or deleted, with the reason in
    the toast. A name already in use gets a ` (2)` suffix.
-5. It types the configured setup commands into the new session's shell, as one line.
+5. It opens a terminal tab in the new session and types the configured setup
+   commands into it, as one line. The session's first tab is whatever the
+   user's new-tab preference opens — a shell, an agent chat or a block chooser —
+   so the commands get a tab of their own.
 
 The branch name is checked against git's ref rules before anything runs, and the
 directory must not already exist. When the computed directory is already a
@@ -102,7 +105,7 @@ repository the focused pane is in and offers both scopes.
 | --- | --- | --- |
 | Base branch | this repo, then all repos | Branch or ref the new worktree branches from |
 | Workspace location | this repo, then all repos | Directory the worktrees are made under |
-| Setup commands | this repo, then all repos | Shell lines typed into the new workspace's session |
+| Setup commands | this repo, then all repos | Shell lines typed into a terminal tab of the new workspace's session |
 
 The base branch of one repository wins over the value shared by all of them, so a
 single repository can follow `develop` while everything else uses `main`.
@@ -120,10 +123,10 @@ root, and defaults to `~/workspaces`. The worktree goes to
 
 ### Setup commands
 
-`setup_commands` runs shell commands in the new workspace's own session, so a
-command that fails cannot fail the creation the way a git hook can: the list is
-typed into that session's shell as one line, which the shell parses whole before
-running any of it.
+`setup_commands` runs shell commands in a terminal tab of the new workspace's
+session, so a command that fails cannot fail the creation the way a git hook
+can: the list is typed into that tab's shell as one line, which the shell
+parses whole before running any of it.
 
 ```json
 { "setup_commands": ["pnpm install", "cp ../api/.env .env"] }

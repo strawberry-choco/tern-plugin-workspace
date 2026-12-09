@@ -156,48 +156,23 @@ local function open_or_switch_workspace(cx: WindowCx, rec: WorkspaceRecord): ()
 	tern.chrome.refresh()
 end
 
---- The shell pane of `session_id`: the focused pane when it belongs to that session, else the
---- session's first terminal pane. nil when the session has no shell to type into.
-local function session_shell_pane(cx: WindowCx, session_id: number): number?
-	local tabs: { [number]: boolean } = {}
-	for _, info in cx.session:sessions() do
-		if info.id == session_id then
-			for _, tab in info.tabs do
-				tabs[tab] = true
-			end
-		end
-	end
-	if next(tabs) == nil then
-		return nil
-	end
-
-	local focused = cx.session:focused()
-	if focused ~= nil then
-		local pane = cx.session:pane(focused)
-		if pane ~= nil and pane.tab ~= nil and tabs[pane.tab] == true then
-			return focused
-		end
-	end
-
-	for _, pane in cx.session:panes() do
-		if pane.kind == "terminal" and pane.tab ~= nil and tabs[pane.tab] == true then
-			return pane.pane
-		end
-	end
-	return nil
-end
-
---- Types the configured setup commands into the new session's shell, so they run where the
---- user can watch, interrupt and re-run them: a command that fails leaves the workspace, its
---- session and its record in place. The list becomes one line, which the shell parses whole
---- before running any of it, so a command that reads stdin cannot swallow the ones after it.
-local function run_setup_commands(cx: WindowCx, session_id: number, commands: { string }): ()
+--- Opens a terminal tab of the workspace's session and types the setup commands into it,
+--- so they run where the user can watch, interrupt and re-run them: a command that fails
+--- leaves the workspace, its session and its record in place. The session's first tab is
+--- not a reliable target: it follows the user's new-tab preference, which can open an
+--- agent chat or a block chooser there instead of a shell. The list becomes one line,
+--- which the shell parses whole before running any of it, so a command that reads stdin
+--- cannot swallow the ones after it.
+local function run_setup_commands(cx: WindowCx, worktree_path: string, commands: { string }): ()
 	if #commands == 0 then
 		return
 	end
-	local pane = session_shell_pane(cx, session_id)
+	-- The caller's sessions:create switched to the workspace's session, and new_tab opens a
+	-- tab in the current one, so the terminal joins that session. No launch block is named,
+	-- so the pane runs a shell whatever the new-tab preference says.
+	local pane = cx.layout:new_tab({ cwd = worktree_path })
 	if pane == nil then
-		cx:toast("error", "Setup commands not run", "The new session has no shell pane")
+		cx:toast("error", "Setup commands not run", "Could not open a terminal tab in the new session")
 		return
 	end
 	cx:run(pane, table.concat(commands, "; ") .. "\r")
@@ -325,7 +300,7 @@ local function create_workspace(
 		end
 		cx1:toast("success", "Workspace created", branch_name .. " → " .. worktree_path)
 		-- Last, so anything this raises cannot lose the record or the session binding.
-		run_setup_commands(cx1, session.id, effective_cfg.setup_commands)
+		run_setup_commands(cx1, worktree_path, effective_cfg.setup_commands)
 	end)
 end
 
@@ -335,7 +310,7 @@ end
 -- 3. Resolve base branch & workspace location from config
 -- 4. Create git worktree
 -- 5. Open workspace as a new Tern session and persist metadata
--- 6. Type the configured setup commands into the new session's shell
+-- 6. Open a terminal tab in the new session and type the configured setup commands into it
 local function start_create_flow(cx: WindowCx, start_dir: string?): ()
 	if tern.runtime.os == "ios" then
 		cx:toast("error", "Workspaces require desktop Tern", "Git worktrees cannot run on iOS")
