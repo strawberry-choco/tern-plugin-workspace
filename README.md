@@ -76,9 +76,9 @@ starting, retires the mark, which survives reloads in the plugin's key-value
 store. The session the window shows is the bold one with the tree icon. Click a
 row to switch to that session.
 
-The sidebar follows the window: switching to a session without one re-opens it
-there at the width it last had (drag the divider and re-open to change it), and
-closing it by hand in one session leaves the others alone. The pane is a Tern
+The sidebar follows the window: switching to a tab without one opens it there
+at the width it last had (drag the divider and re-open to change it), and
+closing it by hand in one tab leaves the others alone. The pane is a Tern
 canvas — it persists reloads and restarts, takes no keyboard input (clicks
 only), and is fed by the window: repository roots are resolved with `git
 rev-parse` from each session's first tab's directory, remembered per directory,
@@ -271,9 +271,9 @@ opening a window and reading the log rather than by `tern plugin list`.
   same path on the local machine.
 - The base branch must exist in the repository; a configured branch that does not
   is reported, with the scope that named it, instead of falling back.
-- The sidebar is a pane in the current session's tab, not window chrome: it
-  follows the window by re-opening in each session it shows, and takes clicks
-  only (a Tern canvas has no keyboard input).
+- The sidebar is a pane in a tab, not window chrome: it follows the window by
+  opening one in each tab it shows, and takes clicks only (a Tern canvas has
+  no keyboard input).
 - Two windows on one Tern each feed the sidebar canvas they show, so the
   current-session marker can briefly name the other window's session; the rows
   and statuses themselves agree.

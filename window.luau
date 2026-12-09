@@ -1074,9 +1074,9 @@ end
 -- Lua. It groups every session by repository, shows a status dot per session —
 -- an unseen turn finish (green, red when it failed) over waiting for input
 -- (amber) and working (blue) — and switches sessions on a click. The canvas
--- lives in a tab of one session, so `follow_sidebar` re-opens one wherever the
--- window goes; `lib/sidebar` builds the view itself, pure, and workspace.css
--- sets the dot colors over the view root's class.
+-- lives in a tab, so `follow_sidebar` opens one in whatever tab the window
+-- shows; `lib/sidebar` builds the view itself, pure, and workspace.css sets
+-- the dot colors over the view root's class.
 
 local SIDEBAR_TITLE = "Sessions"
 local SIDEBAR_ABOUT =
@@ -1091,7 +1091,7 @@ local SIDEBAR_SETTLE_MS = 500
 -- Canvas panes this window feeds. Canvases persist reloads and restarts while
 -- window state does not, so `discover_sidebar` refills this on every cycle.
 local sidebar_panes: { [number]: boolean } = {}
--- True while the sidebar should re-open in whatever session the window shows.
+-- True while the sidebar should open in whatever tab the window shows.
 local sidebar_follow = false
 -- The share of its split the sidebar last had, so a re-open keeps the width.
 local sidebar_ratio: number? = nil
@@ -1350,20 +1350,19 @@ local function pane_share(node: TabTree, pane: number): number?
 end
 
 --- Reads the width the user left the sidebar at, so a re-open keeps it: the
---- share of a canvas in the session the window shows (the one the user just
+--- share of a canvas in the tab the window shows (the one the user just
 --- resized), else of any canvas this window feeds.
 local function remember_sidebar_ratio(cx: WindowCx): ()
-	local current_tabs: { [number]: boolean } = {}
-	local ok_c, raw_sessions = pcall(function()
-		return cx.session:sessions()
+	local focused_tab: number? = nil
+	local ok_f, focused = pcall(function()
+		return cx.session:focused()
 	end)
-	if ok_c and type(raw_sessions) == "table" then
-		for _, session in raw_sessions do
-			if session.current then
-				for _, tab_id in session.tabs do
-					current_tabs[tab_id] = true
-				end
-			end
+	if ok_f and focused ~= nil then
+		local ok_ft, tab_of_focused = pcall(function()
+			return cx.session:tab_of(focused)
+		end)
+		if ok_ft then
+			focused_tab = tab_of_focused
 		end
 	end
 	local share_current: number? = nil
@@ -1380,7 +1379,7 @@ local function remember_sidebar_ratio(cx: WindowCx): ()
 				local share = pane_share(layout.root, pane)
 				if share ~= nil and share > 0 and share < 1 then
 					share_any = share
-					if current_tabs[tab] then
+					if tab == focused_tab then
 						share_current = share
 					end
 				end
@@ -1473,51 +1472,41 @@ local function close_sidebar(cx: WindowCx): ()
 	sidebar_follow = false
 end
 
---- Whether one of this window's canvases sits in a tab of `session_id`.
-local function sidebar_in_session(cx: WindowCx, session_id: number): boolean
-	local sidebar_tabs: { [number]: boolean } = {}
+--- Whether one of this window's canvases sits in `tab_id`.
+local function sidebar_in_tab(cx: WindowCx, tab_id: number): boolean
 	for pane in pairs(sidebar_panes) do
 		local ok, tab = pcall(function()
 			return cx.session:tab_of(pane)
 		end)
-		if ok and tab ~= nil then
-			sidebar_tabs[tab] = true
-		end
-	end
-	local ok, tabs = pcall(function()
-		return cx.session:tabs()
-	end)
-	if not ok or type(tabs) ~= "table" then
-		return false
-	end
-	for _, tab in tabs do
-		if sidebar_tabs[tab.id] and tab.session == session_id then
+		if ok and tab == tab_id then
 			return true
 		end
 	end
 	return false
 end
 
---- Keeps a sidebar in whatever session the window shows: when none of the fed
---- canvases lives in the current session, and that session has a tab to split,
---- one opens there. Sessions without tabs are left alone.
+--- Keeps a sidebar in whatever tab the window shows: when none of the fed
+--- canvases lives in the focused pane's tab, one opens there, so the sidebar
+--- follows tab switches instead of hiding with the tab it opened in. A parked
+--- pane names no tab, so focus there is left alone.
 local function follow_sidebar(cx: WindowCx): ()
 	if not sidebar_follow then
 		return
 	end
-	local ok, raw_sessions = pcall(function()
-		return cx.session:sessions()
+	local ok_f, focused = pcall(function()
+		return cx.session:focused()
 	end)
-	if not ok or type(raw_sessions) ~= "table" then
+	if not ok_f or focused == nil then
 		return
 	end
-	for _, session in raw_sessions do
-		if session.current then
-			if #session.tabs > 0 and not sidebar_in_session(cx, session.id) then
-				open_sidebar(cx, false)
-			end
-			return
-		end
+	local ok_t, tab = pcall(function()
+		return cx.session:tab_of(focused)
+	end)
+	if not ok_t or tab == nil then
+		return
+	end
+	if not sidebar_in_tab(cx, tab) then
+		open_sidebar(cx, false)
 	end
 end
 
