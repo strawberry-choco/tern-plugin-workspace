@@ -14,3 +14,14 @@
 .ft-head .ft-plugin[data-plugin='workspace'] {
 	color: var(--t2);
 }
+
+/* The sessions sidebar's status dots, omp-status's fixed colors: the green,
+   red, amber and blue its tab dots use, legible in light and dark themes
+   alike. Scoped to the sidebar view's root class (lib/sidebar.luau sets it), so
+   nothing else that uses these tokens is recolored. */
+.ws-sessions {
+	--sf-c-accent: #4c9eff;
+	--sf-c-warning: #e3c04b;
+	--sf-c-success: #4cbb70;
+	--sf-c-error: #ef6b73;
+}

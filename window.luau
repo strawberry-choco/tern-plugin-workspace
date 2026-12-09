@@ -1071,14 +1071,16 @@ local function start_configure_flow(cx: WindowCx): ()
 end
 
 -- Sessions sidebar: a `tern.canvas` pane this window owns and feeds from window
--- Lua. It groups every session by repository, shows the states of the agent
--- (omp) tabs each session holds, and switches sessions on a click. The canvas
+-- Lua. It groups every session by repository, shows a status dot per session —
+-- an unseen turn finish (green, red when it failed) over waiting for input
+-- (amber) and working (blue) — and switches sessions on a click. The canvas
 -- lives in a tab of one session, so `follow_sidebar` re-opens one wherever the
--- window goes; `lib/sidebar` builds the view itself, pure.
+-- window goes; `lib/sidebar` builds the view itself, pure, and workspace.css
+-- sets the dot colors over the view root's class.
 
 local SIDEBAR_TITLE = "Sessions"
 local SIDEBAR_ABOUT =
-	"Sessions grouped by repository, with the states of their agent tabs. Click a session to switch to it."
+	"Sessions grouped by repository, one status dot per session for its agent tabs. Click a session to switch to it."
 local SIDEBAR_DEFAULT_RATIO = 0.22
 local SIDEBAR_REFRESH_MS = 60
 --- A pane fresh from `cx.canvas:open` is not yet addressable by `cx.canvas:set`
@@ -1134,10 +1136,93 @@ local function resolve_sidebar_repo(cwd: string): string?
 	return nil
 end
 
---- Every session as the sidebar draws it: its repository root and the states of
---- its agent tabs. A parked pane has no tab, so a parked agent joins no session
---- until it is dealt back into one. A cwd that does not exist locally (a remote
---- session's path) is never handed to git.
+-- Agent turns that ended while the user was in another session, one kv key per
+-- agent pane: `unseen:<pane>` = "done" | "failed". omp-status's scheme: the
+-- marks survive reloads, every window half shares them, and a write touches
+-- one key, so two windows never clobber each other's marks. A pane this window
+-- never sees close (a restart that reids panes) can leave a stale key behind;
+-- it is inert.
+local UNSEEN_PREFIX = "unseen:"
+
+local function get_unseen(pane: number): ("done" | "failed")?
+	local ok, value = pcall(function()
+		return tern.kv.get(UNSEEN_PREFIX .. tostring(pane))
+	end)
+	if ok and (value == "done" or value == "failed") then
+		return value
+	end
+	return nil
+end
+
+local function set_unseen(pane: number, result: string?): ()
+	pcall(function()
+		tern.kv.set(UNSEEN_PREFIX .. tostring(pane), result)
+	end)
+end
+
+--- The session a pane's tab belongs to; nil for a parked pane, or one this
+--- window does not know.
+local function session_of_pane(cx: WindowCx, pane: number): number?
+	local ok_t, tab = pcall(function()
+		return cx.session:tab_of(pane)
+	end)
+	if not ok_t or tab == nil then
+		return nil
+	end
+	local ok_tabs, tabs = pcall(function()
+		return cx.session:tabs()
+	end)
+	if not ok_tabs or type(tabs) ~= "table" then
+		return nil
+	end
+	for _, t in tabs do
+		if t.id == tab then
+			return t.session
+		end
+	end
+	return nil
+end
+
+--- Retires the unseen-finish marks of the session the window is showing: the
+--- user is looking at it, so its green and red dots stop being news. Runs on
+--- every refresh cycle — sidebar open or not — so visiting a session always
+--- counts.
+local function sweep_unseen(cx: WindowCx): ()
+	local ok, cur = pcall(function()
+		return cx.sessions:current()
+	end)
+	if not ok or cur == nil then
+		return
+	end
+	local ok_p, raw_panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if not ok_p or type(raw_panes) ~= "table" then
+		return
+	end
+	local ok_t, raw_tabs = pcall(function()
+		return cx.session:tabs()
+	end)
+	if not ok_t or type(raw_tabs) ~= "table" then
+		return
+	end
+	local tab_session: { [number]: number } = {}
+	for _, tab in raw_tabs do
+		tab_session[tab.id] = tab.session
+	end
+	for _, pane in raw_panes do
+		local tab = pane.tab
+		if tab ~= nil and tab_session[tab] == cur.id and get_unseen(pane.pane) ~= nil then
+			set_unseen(pane.pane, nil)
+		end
+	end
+end
+
+--- Every session as the sidebar draws it: its repository root, the states of
+--- its agent tabs, and how their turns ended unseen — the sidebar's status
+--- dot. A parked pane has no tab, so a parked agent joins no session until it
+--- is dealt back into one. A cwd that does not exist locally (a remote
+-- session's path) is never handed to git.
 local function collect_sidebar(cx: WindowCx): { sidebar.SessionInput }
 	local ok_s, raw_sessions = pcall(function()
 		return cx.session:sessions()
@@ -1194,6 +1279,19 @@ local function collect_sidebar(cx: WindowCx): { sidebar.SessionInput }
 		end
 	end
 
+	-- Unseen turn finishes, merged per session with green over red: a pane
+	-- whose turn ended "done" beats one whose ended "failed".
+	local unseen_by_session: { [number]: ("done" | "failed") } = {}
+	for _, pane in panes do
+		if pane.kind == "agent" then
+			local pane_session_id = pane_session[pane.pane]
+			local result = if pane_session_id ~= nil then get_unseen(pane.pane) else nil
+			if result ~= nil and unseen_by_session[pane_session_id] ~= "done" then
+				unseen_by_session[pane_session_id] = result
+			end
+		end
+	end
+
 	local out: { sidebar.SessionInput } = {}
 	for _, session in sessions do
 		local rep: string? = nil
@@ -1216,9 +1314,9 @@ local function collect_sidebar(cx: WindowCx): { sidebar.SessionInput }
 			name = session.name,
 			current = session.current,
 			locked = session.locked,
-			tabs = #session.tabs,
 			repo_root = repo_root,
 			agents = agent_states[session.id] or {},
+			unseen = unseen_by_session[session.id],
 			workspace = store.find_by_session(session.id, session.name) ~= nil,
 		})
 	end
@@ -1435,6 +1533,7 @@ local function schedule_sidebar_refresh(): ()
 		if cx == nil then
 			return
 		end
+		sweep_unseen(cx)
 		discover_sidebar(cx)
 		follow_sidebar(cx)
 		if next(sidebar_panes) ~= nil then
@@ -1751,6 +1850,7 @@ tern.on("pane_created", function(_ev: any, cx: WindowCx)
 end)
 
 tern.on("pane_closed", function(ev: PaneEvent, cx: WindowCx)
+	set_unseen(ev.pane, nil)
 	if sidebar_panes[ev.pane] ~= nil then
 		sidebar_panes[ev.pane] = nil
 		sidebar_opened_at[ev.pane] = nil
@@ -1776,11 +1876,34 @@ tern.on("session_ended", function(ev: SessionEndedEvent, cx: WindowCx)
 	schedule_sidebar_refresh()
 end)
 
--- Agent tab state: the sidebar's per-session status lines.
-tern.on("agent_state", function(_ev: AgentStateEvent, _cx: WindowCx)
+-- Agent tab state: the sidebar's status dot. A new turn makes the next finish
+-- news again.
+tern.on("agent_state", function(ev: AgentStateEvent, _cx: WindowCx)
+	if ev.new == "working" and get_unseen(ev.pane) ~= nil then
+		set_unseen(ev.pane, nil)
+	end
 	schedule_sidebar_refresh()
 end)
 
-tern.on("agent_finished", function(_ev: AgentFinishedEvent, _cx: WindowCx)
+-- An agent turn that ended while the window showed another session is news:
+-- the sidebar's green (done) or red (failed) dot, until the user visits the
+-- session or the agent's next turn starts. Exited and closed agents carry no
+-- result to show. omp-status's rule, at session grain.
+tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
+	if ev.result == "done" or ev.result == "failed" then
+		local session = session_of_pane(cx, ev.pane)
+		local ok, cur = pcall(function()
+			return cx.sessions:current()
+		end)
+		if session ~= nil and (not ok or cur == nil or cur.id ~= session) then
+			if get_unseen(ev.pane) ~= ev.result then
+				set_unseen(ev.pane, ev.result)
+			end
+		else
+			set_unseen(ev.pane, nil)
+		end
+	else
+		set_unseen(ev.pane, nil)
+	end
 	schedule_sidebar_refresh()
 end)

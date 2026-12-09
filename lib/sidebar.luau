@@ -1,15 +1,19 @@
 --!strict
 
 -- The Sessions sidebar's view: one `tern.ui` tree built from every session, the
--- repository root each belongs to, and the states of the agent blocks running in
--- them. Pure — no cx, no processes, no disk — so `window.luau` can call it from
--- any handler, on the event budget, and feed the tree to `cx.canvas`.
+-- repository root each belongs to, the states of the agent blocks running in
+-- them, and how their turns ended unseen. Pure — no cx, no processes, no disk —
+-- so `window.luau` can call it from any handler, on the event budget, and feed
+-- the tree to `cx.canvas`.
 --
 -- Shape: one collapsible card per repository (the repo name as its head, the
--- session count as its meta), the sessions as one `list` of rows, and the agent
--- states right-aligned on each row. Rows are keyed `sess-<id>`, which is how a
--- canvas click names the row the user chose; cards are keyed by repo root, which
--- is what keeps a group's fold across re-renders.
+-- session count as its meta), the sessions as one `list` of rows, and one
+-- right-aligned status dot per row: green for a turn that finished while the
+-- user was in another session, red when it failed, amber while an agent waits
+-- for input, blue while one works — omp-status's colors, set by workspace.css
+-- over the root's class. Rows are keyed `sess-<id>`, which is how a canvas click
+-- names the row the user chose; cards are keyed by repo root, which is what
+-- keeps a group's fold across re-renders.
 
 local config = require("./config")
 
@@ -26,13 +30,15 @@ export type SessionInput = {
 	name: string,
 	current: boolean,
 	locked: boolean,
-	--- Tab count.
-	tabs: number,
 	--- Repository root the session belongs to, or nil while unresolved (or
 	--- known not to be a repository).
 	repo_root: string?,
 	--- States of the agent blocks in the session's tabs, one entry per agent.
 	agents: { AgentState },
+	--- How an agent turn in this session ended while the user was in another
+	--- session: "done" or "failed" (green or red). nil while there is no such
+	--- turn to look at.
+	unseen: ("done" | "failed")?,
 	--- Whether the session belongs to a recorded workspace.
 	workspace: boolean,
 }
@@ -48,51 +54,48 @@ type Group = {
 --- Label of the group for sessions without a resolved repository; drawn last.
 sidebar.UNKNOWN_LABEL = "No repository"
 
-local STATE_ORDER: { AgentState } = { "working", "waiting_input", "idle", "exited" }
+-- Drawn agent states, most demanding first. Idle and exited agents are not
+-- news, so neither draws: a session whose agents are all idle or exited shows
+-- no dot unless one of its turns ended unseen.
+local STATE_ORDER: { AgentState } = { "waiting_input", "working" }
 local STATE_TOKEN: { [AgentState]: string } = {
 	working = "accent",
 	waiting_input = "warning",
-	idle = "muted",
-	exited = "dim",
 }
 
-local function state_word(state: AgentState): string
-	if state == "waiting_input" then
-		return "waiting"
-	end
-	return state
-end
+local UNSEEN_TOKEN: { [string]: string } = {
+	done = "success",
+	failed = "error",
+}
 
---- The right-aligned agent states of one session, most demanding first.
-local function status_value(session: SessionInput): { Span }
-	local counts: { [AgentState]: number } = {}
-	for _, state in session.agents do
-		counts[state] = (counts[state] or 0) + 1
-	end
-	local spans: { Span } = {}
-	for _, state in STATE_ORDER do
-		local count = counts[state]
-		if count ~= nil and count > 0 then
-			if #spans > 0 then
-				table.insert(spans, ui.span(" · ", "dim"))
+--- The right-aligned status dot of one session, most demanding first: a turn
+--- that ended unseen (window.luau merges "done" over "failed", green beats
+--- red), then an agent waiting for input, then one working.
+local function status_dot(session: SessionInput): { Span }
+	local token: string? = nil
+	if session.unseen ~= nil then
+		token = UNSEEN_TOKEN[session.unseen]
+	else
+		for _, state in STATE_ORDER do
+			if table.find(session.agents, state) ~= nil then
+				token = STATE_TOKEN[state]
+				break
 			end
-			table.insert(spans, ui.span(string.format("%d %s", count, state_word(state)), STATE_TOKEN[state]))
 		end
 	end
-	return spans
+	if token == nil then
+		return {}
+	end
+	return { ui.span("●", token) }
 end
 
 --- One session row. The current session is the bold one; a workspace session
 --- wears the plugin's tree icon.
 local function session_row(session: SessionInput): Item
-	local detail = if session.tabs == 1 then "1 tab" else string.format("%d tabs", session.tabs)
-	if session.locked then
-		detail = detail .. " · locked"
-	end
 	return {
 		label = { ui.span(session.name, if session.current then "strong" else nil) },
-		detail = detail,
-		value = status_value(session),
+		detail = if session.locked then "locked" else nil,
+		value = status_dot(session),
 		icon = if session.workspace or session.current then "tree" else nil,
 		tone = if session.current then "accent" else nil,
 	}
@@ -148,11 +151,18 @@ local function sanitize(path: string): string
 	return (string.gsub(path, "[^%w]", "-"))
 end
 
+--- The view root: a column inside a `ws-sessions` div, the class workspace.css
+--- scopes the dot colors to. A canvas draws its view root as a plain node, so
+--- a `role` here never reaches the region element a block's root would tag.
+local function view_root(children: { Node }): Node
+	return ui.el("div", { class = "ws-sessions" }, { ui.col(children) })
+end
+
 --- The sidebar view: one card per repository, ordered by repo name, sessions
 --- without one last. A window without sessions shows a muted line instead.
 function sidebar.build(sessions: { SessionInput }): Node
 	if #sessions == 0 then
-		return ui.col({ ui.text({ ui.span("No sessions yet", "muted") }) })
+		return view_root({ ui.text({ ui.span("No sessions yet", "muted") }) })
 	end
 
 	-- Keys must be unique among the root's children and stable across renders
@@ -205,7 +215,7 @@ function sidebar.build(sessions: { SessionInput }): Node
 	for _, group in groups do
 		table.insert(children, group_card(group))
 	end
-	return ui.col(children)
+	return view_root(children)
 end
 
 return sidebar

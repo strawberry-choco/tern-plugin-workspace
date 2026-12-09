@@ -67,11 +67,14 @@ exposes text and segments for tabs, not per-tab controls.
 `Toggle sessions sidebar` opens a canvas pane as a right split of the focused
 pane: every session in the window under one collapsible card per repository
 (the repository's name as the card's head), sessions whose repository cannot be
-resolved under a last `No repository` card. Each row shows the session's name,
-its tab count, and the states of its agent (omp) tabs — how many work, wait for
-input, sit idle or have exited — right-aligned, in the state's color. The
-session the window shows is the bold one with the tree icon. Click a row to
-switch to that session.
+resolved under a last `No repository` card. Each row shows the session's name
+and, right-aligned, one status dot in omp-status's fixed colors: green when an
+agent turn finished while you were in another session, red when it failed
+(green beats red), amber while an agent waits for input, blue while one works —
+idle and exited draw nothing. Visiting the session, or its agent's next turn
+starting, retires the mark, which survives reloads in the plugin's key-value
+store. The session the window shows is the bold one with the tree icon. Click a
+row to switch to that session.
 
 The sidebar follows the window: switching to a session without one re-opens it
 there at the width it last had (drag the divider and re-open to change it), and
@@ -240,11 +243,11 @@ leaves the worktree and the session gone and reports the reason in the toast.
 | --- | --- |
 | `plugin.toml` | Manifest: id `workspace`, window entry, one style sheet |
 | `window.luau` | Commands, chrome registration, the create/delete/switch/configure flows, the sessions sidebar canvas |
-| `lib/sidebar.luau` | The sessions sidebar's view: sessions, repositories and agent states as one `tern.ui` tree |
+| `lib/sidebar.luau` | The sessions sidebar's view: sessions, repositories and status dots as one `tern.ui` tree |
 | `lib/config.luau` | Settings, path and branch validation, worktree path resolution |
 | `lib/store.luau` | Workspace records, with an in-memory copy for the chrome formatters |
 | `lib/git.luau` | `git` calls: repo root, base branch, worktree add/remove/prune, branch delete |
-| `workspace.css` | Styles the status segments and the Files pane button |
+| `workspace.css` | Styles the status segments, the Files pane button and the sidebar's status dots |
 
 ## Development
 
