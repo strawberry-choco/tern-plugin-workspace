@@ -1101,6 +1101,9 @@ local sidebar_repo_pending: { [string]: boolean } = {}
 -- When each pane's canvas opened, to skip the first `set` on a fresh pane.
 local sidebar_opened_at: { [number]: number } = {}
 local sidebar_refresh_due = false
+-- The groups the last view drew, in draw order: a canvas action names a group
+-- head by its key, and this maps it back to the repository the user acted on.
+local sidebar_groups: { sidebar.GroupInfo } = {}
 
 local refresh_sidebar: (cx: WindowCx) -> ()
 local discover_sidebar: (cx: WindowCx) -> ()
@@ -1323,6 +1326,124 @@ local function collect_sidebar(cx: WindowCx): { sidebar.SessionInput }
 	return out
 end
 
+-- Group order and folds live in the plugin's key/value store, so the order is
+-- the same in every window and a fold survives reloads. A fold is one key per
+-- repository — `fold:<root>` = true while folded — so two windows toggling
+-- different groups never overwrite each other; the order is one list, written
+-- whole whenever a group moves.
+local GROUP_ORDER_KEY = "group_order"
+local FOLD_PREFIX = "fold:"
+local FOLD_UNKNOWN = FOLD_PREFIX .. "no-repository"
+
+local function fold_key(root: string): string
+	if root == "" then
+		return FOLD_UNKNOWN
+	end
+	return FOLD_PREFIX .. root
+end
+
+local function group_folded(root: string): boolean
+	local ok, value = pcall(function()
+		return tern.kv.get(fold_key(root))
+	end)
+	return ok and value == true
+end
+
+local function stored_group_order(): { string }
+	local ok, value = pcall(function()
+		return tern.kv.get(GROUP_ORDER_KEY)
+	end)
+	if not ok or type(value) ~= "table" then
+		return {}
+	end
+	local order: { string } = {}
+	for _, root in value do
+		if type(root) == "string" and root ~= "" then
+			table.insert(order, root)
+		end
+	end
+	return order
+end
+
+local function write_group_order(order: { string }): ()
+	pcall(function()
+		tern.kv.set(GROUP_ORDER_KEY, order)
+	end)
+end
+
+--- The view state for one build: the stored order, and whether each group the
+--- sessions need is folded.
+local function sidebar_state(sessions: { sidebar.SessionInput }): sidebar.SidebarState
+	local folds: { [string]: boolean } = {}
+	local seen: { [string]: boolean } = {}
+	for _, session in sessions do
+		local root = if session.repo_root ~= nil then session.repo_root else ""
+		if not seen[root] then
+			seen[root] = true
+			folds[root] = group_folded(root)
+		end
+	end
+	return { order = stored_group_order(), folds = folds }
+end
+
+--- Builds the view and keeps the group list a fold or reorder action needs.
+local function build_sidebar_view(sessions: { sidebar.SessionInput }): Node
+	local view, groups = sidebar.build(sessions, sidebar_state(sessions))
+	sidebar_groups = groups
+	return view
+end
+
+--- The repository root a canvas action's node names, or nil when the node is
+--- not one of the groups the last build drew.
+local function action_group_root(node: string): string?
+	local padded = "." .. node .. "."
+	for _, group in sidebar_groups do
+		-- A fold lands on the head (its own key); a swipe lands on the card
+		-- (`grp-<key>`) that lifts.
+		if string.find(padded, "." .. group.key .. ".", 1, true) ~= nil
+			or string.find(padded, ".grp-" .. group.key .. ".", 1, true) ~= nil
+		then
+			return group.root
+		end
+	end
+	return nil
+end
+
+--- Folds or unfolds one group, stored for every window and reload.
+local function toggle_group(root: string, cx: WindowCx): ()
+	local folded = group_folded(root)
+	pcall(function()
+		tern.kv.set(fold_key(root), if folded then nil else true)
+	end)
+	refresh_sidebar(cx)
+end
+
+--- Moves one group a place up or down in the drawn order and stores the result.
+--- The canvas reports only where a dragged child landed, never which child
+--- moved, so a reorder is a one-place move from the node the user swiped.
+local function move_group(root: string, delta: number, cx: WindowCx): ()
+	if root == "" then
+		return
+	end
+	local order: { string } = {}
+	for _, group in sidebar_groups do
+		if group.root ~= "" then
+			table.insert(order, group.root)
+		end
+	end
+	local from = table.find(order, root)
+	if from == nil then
+		return
+	end
+	local to = from + delta
+	if to < 1 or to > #order then
+		return
+	end
+	order[from], order[to] = order[to], order[from]
+	write_group_order(order)
+	refresh_sidebar(cx)
+end
+
 --- The share of its parent split a pane takes: `ratio` as the first child,
 --- `1 - ratio` as the second. A pane deeper in the tree reports its own split,
 --- which is the share a re-open reproduces.
@@ -1394,7 +1515,7 @@ end
 
 --- Rebuilds the sidebar view and feeds it to every canvas this window owns.
 function refresh_sidebar(cx: WindowCx): ()
-	local view = sidebar.build(collect_sidebar(cx))
+	local view = build_sidebar_view(collect_sidebar(cx))
 	local now = tern.now()
 	for pane in pairs(sidebar_panes) do
 		if now - (sidebar_opened_at[pane] or 0) < SIDEBAR_SETTLE_MS then
@@ -1418,7 +1539,7 @@ end
 --- had or a default, and adopts the new canvas pane. `announce` toasts a
 --- failure; the follow-in only logs it and stops following.
 local function open_sidebar(cx: WindowCx, announce: boolean): ()
-	local view = sidebar.build(collect_sidebar(cx))
+	local view = build_sidebar_view(collect_sidebar(cx))
 	local ratio = sidebar_ratio
 	if ratio == nil or ratio <= 0 or ratio >= 1 then
 		ratio = SIDEBAR_DEFAULT_RATIO
@@ -1761,12 +1882,31 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx)
 	return false
 end)
 
--- Sidebar clicks: the row's key names the clicked node, so `sess-<id>` picks
--- the session to switch to.
+-- Sidebar actions: a group head's key names the group a fold or swipe applies
+-- to, and a row's key names the session to switch to. The event carries its
+-- canvas's owner, so an action is handled even before a refresh cycle has
+-- re-adopted the canvases after a reload or restart.
 tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean
-	-- The event carries its canvas's owner, so a click is handled even before a
-	-- refresh cycle has re-adopted the canvases after a reload or restart.
-	if ev.owner ~= tern.plugin.id or ev.act ~= "switch" then
+	if ev.owner ~= tern.plugin.id then
+		return false
+	end
+	if ev.act == "fold" or ev.act == "order-up" or ev.act == "order-down" then
+		if not sidebar_panes[ev.pane] then
+			sidebar_panes[ev.pane] = true
+			sidebar_follow = true
+		end
+		local root = action_group_root(ev.node)
+		if root == nil then
+			return true
+		end
+		if ev.act == "fold" then
+			toggle_group(root, cx)
+		else
+			move_group(root, if ev.act == "order-up" then -1 else 1, cx)
+		end
+		return true
+	end
+	if ev.act ~= "switch" then
 		return false
 	end
 	if not sidebar_panes[ev.pane] then

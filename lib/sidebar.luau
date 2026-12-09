@@ -6,14 +6,18 @@
 -- so `window.luau` can call it from any handler, on the event budget, and feed
 -- the tree to `cx.canvas`.
 --
--- Shape: one collapsible card per repository (the repo name as its head, the
--- session count as its meta), the sessions as one `list` of rows, and one
--- right-aligned status dot per row: green for a turn that finished while the
--- user was in another session, red when it failed, amber while an agent waits
--- for input, blue while one works — omp-status's colors, set by workspace.css
--- over the root's class. Rows are keyed `sess-<id>`, which is how a canvas click
--- names the row the user chose; cards are keyed by repo root, which is what
--- keeps a group's fold across re-renders.
+-- Shape: one group per repository, drawn as a `card` whose whole head is a
+-- small action row, the sessions as one `list` of rows, and one right-aligned
+-- status dot per row: green for a turn that finished while the user was in
+-- another session, red when it failed, amber while an agent waits for input,
+-- blue while one works — omp-status's colors, set by workspace.css over the
+-- root's class. The head folds its list on a click and the card moves the group
+-- on an up or down swipe; both arrive in window.luau as canvas actions named by
+-- the head's or card's key, because a canvas fold is local and a canvas drag
+-- reports only the new index. The group keys and repository roots come back as
+-- the second return value so the window can persist the fold and the order.
+-- Rows are keyed `sess-<id>`, which is how a canvas click names the row the user
+-- chose.
 
 local config = require("./config")
 
@@ -46,9 +50,23 @@ export type SessionInput = {
 type Group = {
 	key: string,
 	label: string,
-	icon: string?,
-	unknown: boolean,
+	root: string,
+	untracked: boolean,
 	sessions: { SessionInput },
+}
+
+--- What a build should remember from before: the user's group order (repository
+--- roots, first shown first) and which groups they folded.
+export type SidebarState = {
+	order: { string }?,
+	folds: { [string]: boolean }?,
+}
+
+--- One group as the build drew it, in draw order: its canvas key, and the
+--- repository root it stands for ("" for the `No repository` group).
+export type GroupInfo = {
+	key: string,
+	root: string,
 }
 
 --- Label of the group for sessions without a resolved repository; drawn last.
@@ -135,15 +153,53 @@ local function session_list(group: { SessionInput }): Node
 	return list
 end
 
-local function group_card(group: Group): Node
-	local count = #group.sessions
-	local props: CardProps = {
-		icon = group.icon,
-		meta = if count == 1 then "1 session" else string.format("%d sessions", count),
+--- One group: a card with no built-in head whose body is the group's own head
+--- row and, while open, its sessions. A click on the head folds the group; a
+--- swipe on the whole card moves it when there is somewhere to go, so Tern
+--- lifts the group and draws it following the pointer — the drag preview. The
+--- card's key and the head's key both name the group a canvas action applies
+--- to; the `No repository` group folds but never moves, since it is always
+--- drawn last.
+local function group_card(
+	group: Group,
+	open: boolean,
+	can_up: boolean,
+	can_down: boolean
+): Node
+	local head_props: { [string]: any } = {
+		class = "ws-group-head",
 		key = group.key,
-		collapsible = true,
+		actions = { click = "fold" },
+		attrs = {
+			role = "button",
+			["aria-expanded"] = if open then "true" else "false",
+		},
 	}
-	return ui.card(group.label, { session_list(group.sessions) }, props)
+	local head = ui.el("div", head_props, {
+		ui.text({
+			ui.span(if open then "▾" else "▸", "muted"),
+			ui.span(" " .. group.label),
+		}),
+	})
+	local children: { Node } = { head }
+	if open then
+		table.insert(children, ui.el("div", { class = "ws-group-list" }, { session_list(group.sessions) }))
+	end
+	local props: { [string]: any } = { key = "grp-" .. group.key }
+	local swipe: { [string]: string } = {}
+	if can_up then
+		swipe.up = "order-up"
+	end
+	if can_down then
+		swipe.down = "order-down"
+	end
+	if next(swipe) ~= nil then
+		props.actions = { swipe = swipe }
+	end
+	-- `ui.card` always writes a head (even an empty one) and its row would keep
+	-- its height above the group row; a bare card node draws headerless, so its
+	-- body padding is ours to set.
+	return ui.node("card", props, children)
 end
 
 --- A stable, sibling-unique node key from a path: `[^%w]` runs become `-`.
@@ -158,11 +214,16 @@ local function view_root(children: { Node }): Node
 	return ui.el("div", { class = "ws-sessions" }, { ui.col(children) })
 end
 
---- The sidebar view: one card per repository, ordered by repo name, sessions
---- without one last. A window without sessions shows a muted line instead.
-function sidebar.build(sessions: { SessionInput }): Node
+--- The sidebar view: one group per repository, in the user's stored order with
+--- groups it does not name yet after them by name, and sessions without a
+--- repository last. A window without sessions shows a muted line instead. The
+--- second return value carries each drawn group's key and root, in draw order.
+function sidebar.build(
+	sessions: { SessionInput },
+	state: SidebarState?
+): (Node, { GroupInfo })
 	if #sessions == 0 then
-		return view_root({ ui.text({ ui.span("No sessions yet", "muted") }) })
+		return view_root({ ui.text({ ui.span("No sessions yet", "muted") }) }), {}
 	end
 
 	-- Keys must be unique among the root's children and stable across renders
@@ -194,8 +255,8 @@ function sidebar.build(sessions: { SessionInput }): Node
 			group = {
 				key = key,
 				label = label,
-				icon = if root ~= "" then "folder" else nil,
-				unknown = root == "",
+				root = root,
+				untracked = root == "",
 				sessions = {},
 			}
 			by_root[root] = group
@@ -204,18 +265,51 @@ function sidebar.build(sessions: { SessionInput }): Node
 		table.insert(group.sessions, session)
 	end
 
+	-- Drawn order: the stored roots first, in their stored order; roots the user
+	-- has never moved come after them by name; the repository-less group is
+	-- always last.
+	local order: { string } = if state ~= nil and state.order ~= nil then state.order else {}
+	local folds: { [string]: boolean } =
+		if state ~= nil and state.folds ~= nil then state.folds else {}
+	local rank: { [string]: number } = {}
+	for index, root in order do
+		if root ~= "" and rank[root] == nil then
+			rank[root] = index
+		end
+	end
 	table.sort(groups, function(a, b)
-		if a.unknown ~= b.unknown then
-			return b.unknown
+		if a.untracked ~= b.untracked then
+			return b.untracked
+		end
+		local ra = rank[a.root]
+		local rb = rank[b.root]
+		if ra ~= nil or rb ~= nil then
+			return (ra or math.huge) < (rb or math.huge)
 		end
 		return a.label:lower() < b.label:lower()
 	end)
 
-	local children: { Node } = {}
+	local known_count = 0
 	for _, group in groups do
-		table.insert(children, group_card(group))
+		if not group.untracked then
+			known_count += 1
+		end
 	end
-	return view_root(children)
+	local children: { Node } = {}
+	local infos: { GroupInfo } = {}
+	local known_seen = 0
+	for _, group in groups do
+		local can_up = false
+		local can_down = false
+		if not group.untracked then
+			known_seen += 1
+			can_up = known_seen > 1
+			can_down = known_seen < known_count
+		end
+		table.insert(children, group_card(group, folds[group.root] ~= true, can_up, can_down))
+		table.insert(infos, { key = group.key, root = group.root })
+	end
+	return view_root(children), infos
 end
 
 return sidebar

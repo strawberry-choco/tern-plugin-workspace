@@ -65,27 +65,32 @@ exposes text and segments for tabs, not per-tab controls.
 ## Sessions sidebar
 
 `Toggle sessions sidebar` opens a canvas pane as a right split of the focused
-pane: every session in the window under one collapsible card per repository
-(the repository's name as the card's head), sessions whose repository cannot be
-resolved under a last `No repository` card. Each row shows the session's name
-and, right-aligned, one status dot in omp-status's fixed colors: green when an
-agent turn finished while you were in another session, red when it failed
-(green beats red), amber while an agent waits for input, blue while one works —
-idle and exited draw nothing. Visiting the session, or its agent's next turn
-starting, retires the mark, which survives reloads in the plugin's key-value
-store. The session the window shows is the bold one with the tree icon. Click a
-row to switch to that session.
+pane: every session in the window under one group per repository (the
+repository's name as the group's head), sessions whose repository cannot be
+resolved under a last `No repository` group. Click a group's head to fold its
+sessions away, and drag the group up or down to move it one place — the whole
+group follows the pointer while you drag. The fold and the order live in the
+plugin's key-value store, so every window shows them and they survive reloads.
+A canvas reports where a dragged card landed but not which card moved, so a drag
+moves one place at a time. Each row shows the session's name and, right-aligned,
+one status dot in omp-status's fixed colors:
+green when an agent turn finished while you were in another session, red when
+it failed (green beats red), amber while an agent waits for input, blue while
+one works — idle and exited draw nothing. Visiting the session, or its agent's
+next turn starting, retires the mark, which survives reloads in the plugin's
+key-value store. The session the window shows is the bold one with the tree
+icon. Click a row to switch to that session.
 
 The sidebar follows the window: switching to a tab without one opens it there
 at the width it last had (drag the divider and re-open to change it), and
 closing it by hand in one tab leaves the others alone. The pane is a Tern
-canvas — it persists reloads and restarts, takes no keyboard input (clicks
-only), and is fed by the window: repository roots are resolved with `git
-rev-parse` from each session's first tab's directory, remembered per directory,
-and a workspace session answers from the recorded repository without running
-git. Parked agent tabs belong to no session while parked, and a session on a
-remote host lands in `No repository`, since the plugin resolves repositories on
-the machine it runs on.
+canvas — it persists reloads and restarts, takes no keyboard input (clicks and
+gestures only), and is fed by the window: repository roots are resolved with
+`git rev-parse` from each session's first tab's directory, remembered per
+directory, and a workspace session answers from the recorded repository
+without running git. Parked agent tabs belong to no session while parked, and a
+session on a remote host lands in `No repository`, since the plugin resolves
+repositories on the machine it runs on.
 
 ## Creating a workspace
 
