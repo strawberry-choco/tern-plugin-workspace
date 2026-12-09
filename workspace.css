@@ -29,7 +29,7 @@
 /* One group per repository. Its card has no built-in head (lib/sidebar.luau
    draws a plain action row as the first body line), so the body keeps neither
    the icon-column indent nor the empty-head padding. A click on the row folds
-   the group; an up or down swipe on the card lifts the whole group. */
+   the group; its 6-dot handle moves it. */
 .ws-sessions .sf-card.nohead > .sf-card-body {
 	padding: 0;
 	gap: 0;
@@ -39,6 +39,7 @@
 	display: flex;
 	align-self: stretch;
 	align-items: center;
+	gap: 4px;
 	min-height: 28px;
 	padding: 0 10px;
 	border-radius: var(--r-card, 6px);
@@ -46,10 +47,24 @@
 	font-family: var(--sans);
 	font-weight: 550;
 	cursor: pointer;
-	overflow: hidden;
 	white-space: nowrap;
 	user-select: none;
 	-webkit-user-select: none;
+}
+
+/* The title takes the room the chevron leaves and cuts short when the pane is
+   narrow. */
+.ws-sessions .ws-group-title {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.ws-sessions .ws-chevron {
+	display: inline-flex;
+	align-items: center;
+	flex: none;
 }
 
 .ws-sessions .ws-group-head:hover {
@@ -61,9 +76,44 @@
 	padding: 0 0 6px 2ch;
 }
 
-/* While a group is dragged, an accent ring keeps the lift reading as a move
-   rather than a dismissal. */
-.ws-sessions .sf-card.sf-swiping {
-	outline: 2px solid var(--sf-c-accent);
-	outline-offset: -1px;
+/* The 6-dot handle is the only drag area: it stays transparent until its row is
+   hovered (or it is hovered or dragged), and Tern lifts just this node, so the
+   handle follows the pointer. */
+.ws-sessions .ws-drag {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex: none;
+	width: 18px;
+	height: 22px;
+	margin-left: -4px;
+	border-radius: 4px;
+	color: var(--t2);
+	cursor: grab;
+	opacity: 0;
+	transition: opacity 120ms ease;
+}
+
+.ws-sessions .ws-group-head:hover .ws-drag,
+.ws-sessions .ws-single:hover .ws-drag,
+.ws-sessions .ws-drag:hover,
+.ws-sessions .ws-drag.sf-swiping {
+	opacity: 1;
+}
+
+.ws-sessions .ws-drag.sf-swiping {
+	cursor: grabbing;
+	color: var(--sf-c-accent);
+}
+
+/* A repository with one session draws no group head: the handle sits beside its
+   one row, which takes the rest of the width. */
+.ws-sessions .ws-single {
+	display: flex;
+	align-items: center;
+}
+
+.ws-sessions .ws-single > .sf-list {
+	flex: 1 1 auto;
+	min-width: 0;
 }

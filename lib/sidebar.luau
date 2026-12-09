@@ -11,13 +11,16 @@
 -- status dot per row: green for a turn that finished while the user was in
 -- another session, red when it failed, amber while an agent waits for input,
 -- blue while one works — omp-status's colors, set by workspace.css over the
--- root's class. The head folds its list on a click and the card moves the group
--- on an up or down swipe; both arrive in window.luau as canvas actions named by
--- the head's or card's key, because a canvas fold is local and a canvas drag
--- reports only the new index. The group keys and repository roots come back as
--- the second return value so the window can persist the fold and the order.
--- Rows are keyed `sess-<id>`, which is how a canvas click names the row the user
--- chose.
+-- root's class. A repository with only one session draws no group head: just
+-- its session row with the same drag handle and status dot. The head folds its
+-- list on a click; a 6-dot handle left of the title (and left of a lone
+-- session's row) moves the group on an up or down swipe, and it is the only
+-- dragged area — Tern lifts the node that carries the swipe. Both arrive in
+-- window.luau as canvas actions named by the head's or handle's key, because a
+-- canvas fold is local and a canvas drag reports only the new index. The group
+-- keys and repository roots come back as the second return value so the window
+-- can persist the fold and the order. Rows are keyed `sess-<id>`, which is how
+-- a canvas click names the row the user chose.
 
 local config = require("./config")
 
@@ -153,13 +156,36 @@ local function session_list(group: { SessionInput }): Node
 	return list
 end
 
+--- The 6-dot handle that drags a group. Tern lifts the node carrying
+--- `actions.swipe`, so only this handle moves the group; a side with nowhere to
+--- go gets no swipe and the handle is inert. workspace.css keeps it invisible
+--- until its row is hovered.
+local function drag_handle(key: string, can_up: boolean, can_down: boolean): Node
+	local swipe: { [string]: string } = {}
+	if can_up then
+		swipe.up = "order-up"
+	end
+	if can_down then
+		swipe.down = "order-down"
+	end
+	local props: { [string]: any } = {
+		class = "ws-drag",
+		key = "grp-" .. key,
+		aria = "Drag to reorder",
+	}
+	if next(swipe) ~= nil then
+		props.actions = { swipe = swipe }
+	end
+	return ui.el("span", props, { ui.node("icon", { name = "grip" }) })
+end
+
 --- One group: a card with no built-in head whose body is the group's own head
---- row and, while open, its sessions. A click on the head folds the group; a
---- swipe on the whole card moves it when there is somewhere to go, so Tern
---- lifts the group and draws it following the pointer — the drag preview. The
---- card's key and the head's key both name the group a canvas action applies
---- to; the `No repository` group folds but never moves, since it is always
---- drawn last.
+--- row and, while open, its sessions. The head is the handle, the title and the
+--- fold chevron; a click on it folds the group, and a swipe on the handle moves
+--- it when there is somewhere to go, so the handle follows the pointer as the
+--- drag preview. The head's key names the group a fold applies to and the
+--- handle's key names it a move; the `No repository` group folds but never
+--- moves, since it is always drawn last.
 local function group_card(
 	group: Group,
 	open: boolean,
@@ -176,30 +202,29 @@ local function group_card(
 		},
 	}
 	local head = ui.el("div", head_props, {
-		ui.text({
-			ui.span(if open then "▾" else "▸", "muted"),
-			ui.span(" " .. group.label),
+		drag_handle(group.key, can_up, can_down),
+		ui.el("span", { class = "ws-group-title" }, { ui.text({ ui.span(group.label) }) }),
+		ui.el("span", { class = "ws-chevron" }, {
+			ui.text({ ui.span(if open then "▾" else "▸", "muted") }),
 		}),
 	})
 	local children: { Node } = { head }
 	if open then
 		table.insert(children, ui.el("div", { class = "ws-group-list" }, { session_list(group.sessions) }))
 	end
-	local props: { [string]: any } = { key = "grp-" .. group.key }
-	local swipe: { [string]: string } = {}
-	if can_up then
-		swipe.up = "order-up"
-	end
-	if can_down then
-		swipe.down = "order-down"
-	end
-	if next(swipe) ~= nil then
-		props.actions = { swipe = swipe }
-	end
 	-- `ui.card` always writes a head (even an empty one) and its row would keep
 	-- its height above the group row; a bare card node draws headerless, so its
 	-- body padding is ours to set.
-	return ui.node("card", props, children)
+	return ui.node("card", { key = "card-" .. group.key }, children)
+end
+
+--- A repository with a single session needs no group head: its session row is
+--- the group, with the same 6-dot handle before it for moving the repository.
+local function single_row(group: Group, can_up: boolean, can_down: boolean): Node
+	return ui.el("div", { class = "ws-single", key = "row-" .. group.key }, {
+		drag_handle(group.key, can_up, can_down),
+		session_list(group.sessions),
+	})
 end
 
 --- A stable, sibling-unique node key from a path: `[^%w]` runs become `-`.
@@ -306,7 +331,10 @@ function sidebar.build(
 			can_up = known_seen > 1
 			can_down = known_seen < known_count
 		end
-		table.insert(children, group_card(group, folds[group.root] ~= true, can_up, can_down))
+		local node = if #group.sessions == 1
+			then single_row(group, can_up, can_down)
+			else group_card(group, folds[group.root] ~= true, can_up, can_down)
+		table.insert(children, node)
 		table.insert(infos, { key = group.key, root = group.root })
 	end
 	return view_root(children), infos

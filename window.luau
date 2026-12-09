@@ -1398,8 +1398,8 @@ end
 local function action_group_root(node: string): string?
 	local padded = "." .. node .. "."
 	for _, group in sidebar_groups do
-		-- A fold lands on the head (its own key); a swipe lands on the card
-		-- (`grp-<key>`) that lifts.
+		-- A fold lands on the head (its own key); a swipe lands on the 6-dot
+		-- handle (`grp-<key>`) that lifts.
 		if string.find(padded, "." .. group.key .. ".", 1, true) ~= nil
 			or string.find(padded, ".grp-" .. group.key .. ".", 1, true) ~= nil
 		then
@@ -1882,10 +1882,11 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx)
 	return false
 end)
 
--- Sidebar actions: a group head's key names the group a fold or swipe applies
--- to, and a row's key names the session to switch to. The event carries its
--- canvas's owner, so an action is handled even before a refresh cycle has
--- re-adopted the canvases after a reload or restart.
+-- Sidebar actions: a group head's key names the group a fold applies to, the
+-- 6-dot handle's key the group a swipe moves, and a row's key names the
+-- session to switch to. The event carries its canvas's owner, so an action is
+-- handled even before a refresh cycle has re-adopted the canvases after a
+-- reload or restart.
 tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean
 	if ev.owner ~= tern.plugin.id then
 		return false

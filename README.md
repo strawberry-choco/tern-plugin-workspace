@@ -66,10 +66,13 @@ exposes text and segments for tabs, not per-tab controls.
 
 `Toggle sessions sidebar` opens a canvas pane as a right split of the focused
 pane: every session in the window under one group per repository (the
-repository's name as the group's head), sessions whose repository cannot be
-resolved under a last `No repository` group. Click a group's head to fold its
-sessions away, and drag the group up or down to move it one place — the whole
-group follows the pointer while you drag. The fold and the order live in the
+repository's name as the group's head, with the fold chevron at its right),
+sessions whose repository cannot be resolved under a last `No repository`
+group. A repository with a single session draws no head at all: just its row,
+with the same drag handle. Click a group's head to fold its sessions away, and
+drag the 6-dot handle at the head's left — the only drag area, transparent
+until the row is hovered — up or down to move the group one place; the handle
+follows the pointer while you drag. The fold and the order live in the
 plugin's key-value store, so every window shows them and they survive reloads.
 A canvas reports where a dragged card landed but not which card moved, so a drag
 moves one place at a time. Each row shows the session's name and, right-aligned,
