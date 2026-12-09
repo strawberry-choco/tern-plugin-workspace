@@ -2,32 +2,34 @@
 
 ## Project Overview
 
-Tern plugin (`id = "workspace"`, name `Workspaces`) that creates a git worktree for a new branch and opens it as its own Tern session. Window-half only: no host half, no server, no build step. It shells out to `git` through `tern.process.run` and persists everything in Tern's plugin key/value store, `tern.kv`.
+Tern plugin (`id = "workspace"`, name `Workspaces`) that creates a git worktree for a new branch and opens it as its own Tern session, and offers a Sessions sidebar (a `tern.canvas` pane) that groups every session by repository with the states of its agent tabs. Window-half only: no host half, no server, no build step. It shells out to `git` through `tern.process.run` and persists everything in Tern's plugin key/value store, `tern.kv`.
 
 Source is **Luau** (`.luau`) with Roblox-style type syntax: `--!strict` headers, `export type`, `local x: T? = nil`, if-expressions (`local s = if a then b else c`), `+=`.
 
 ## Architecture & Data Flow
 
-Three pure-ish modules under `lib/` plus one window entry that wires them to Tern chrome.
+Four pure-ish modules under `lib/` plus one window entry that wires them to Tern chrome.
 
 ```mermaid
 flowchart LR
-  Tern[tern.command / files.button / chrome.status / chrome.widget / tern.on] --> W[window.luau]
+  Tern[tern.command / files.button / chrome.status / chrome.widget / tern.on / cx.canvas] --> W[window.luau]
   W -->|require| C[lib/config]
   W -->|require| G[lib/git]
   W -->|require| S[lib/store]
+  W -->|require| SB[lib/sidebar]
   C -->|tern.kv "config"| KV[(kv.json)]
   S -->|tern.kv "workspaces"| KV
   C -->|reads| RC[".tern/workspace-config.json"]
   G -->|tern.process.run| Git[git CLI]
-  W -->|cx:toast / cx:prompt / cx:pick| UI[Tern UI]
+  W -->|cx:toast / cx:prompt / cx:pick / cx.canvas| UI[Tern UI]
 ```
 
-- **`window.luau`** owns everything with a Tern handle: command registration, chrome renderers, session lifecycle listeners, and the create/delete/switch/configure flows. No git logic lives here beyond calling `lib/git`.
+- **`window.luau`** owns everything with a Tern handle: command registration, chrome renderers, session lifecycle listeners, the create/delete/switch/configure flows, and the sessions sidebar — its `cx.canvas` lifecycle (open/close/follow/discover/refresh), repo resolution cache, and `canvas_action` click handling. No git logic lives here beyond calling `lib/git`.
 - **`lib/config.luau`** resolves settings and paths: KV `config` table > per-repo `.tern/workspace-config.json` > all-repos KV value > defaults. Also does path math (`trim_path`, `basename`, `dirname`, `normalize_path`, `is_path_inside`) and git ref-name validation.
 - **`lib/git.luau`** is the only place that spawns processes: repo root, base-branch resolution, local branch listing, `worktree add/remove/prune`, `branch -d/-D`. Every call goes through `run_git`, which wraps `tern.process.run` with `GIT_TIMEOUT_MS = 30000` and turns a spawn failure (no `git` on `PATH`, iOS) into a failed result, and `worktree_error` words a timed-out `worktree add` around the half-made directory it leaves.
 - **`lib/store.luau`** holds workspace records in an in-memory mirror (`records`, `loaded`) so chrome renderers never touch disk, and writes the whole table back to KV `workspaces` on every mutation. `store.reload()` rebuilds the mirror after a hand edit.
-- **`window.luau` keeps two pieces of state**: `active_workspace` (module-level), resynced by `sync_current_session(cx)` on `window_start`, `focus`, `tab_created`/`tab_closed`, `pane_created`/`pane_closed`, `cwd`, and `session_ended` (a chrome refresh is issued only when the active workspace id changes); and `creating_branch` (module-level), set by `set_creating` around `git.create_worktree` and read by the segment and widget renderers, which is how the flow's one slow step shows as `Creating <branch>`.
+- **`lib/sidebar.luau`** is the sidebar's pure view builder: `sidebar.build(sessions)` turns `SessionInput` records (name, tab count, repository root, agent states, current/locked/workspace flags) into one `tern.ui` tree — one collapsible `card` per repository keyed by repo root, a `list` of `item` rows keyed `sess-<id>` (the key is what a canvas click names), agent-state counts right-aligned as spans. No cx, no processes, no disk.
+- **`window.luau` keeps two pieces of state**: `active_workspace` (module-level), resynced by `sync_current_session(cx)` on `window_start`, `focus`, `tab_created`/`tab_closed`, `pane_created`/`pane_closed`, `cwd`, and `session_ended` (a chrome refresh is issued only when the active workspace id changes); and `creating_branch` (module-level), set by `set_creating` around `git.create_worktree` and read by the segment and widget renderers, which is how the flow's one slow step shows as `Creating <branch>`. The sidebar adds its own module state: `sidebar_panes` (canvas panes this window feeds — refilled by `discover_sidebar` from `cx.canvas:list()` on every refresh cycle, since canvases persist reloads while window state does not), `sidebar_follow` (re-open in whatever session the window shows), `sidebar_ratio` (the share of the split a re-open takes), and the cwd→repo-root cache.
 - **Identity**: workspace `id` = first 16 hex chars of `tern.sha256(worktree_path)`; repo keys = `config.trim_path(repo_root)` from `git rev-parse --git-common-dir --show-toplevel`, so subdirectories and linked worktrees of one repo share a settings entry.
 
 Create flow, in order: iOS guard → focused pane cwd → `resolve_repo_root` → `prompt` name → validate branch → resolve worktree path (existing recorded workspace at that path switches instead of failing) → `resolve_base_branch` → `create_worktree` → `sessions:create` with a de-duplicated name → `store.upsert` (written even when the session failed, so a partial create stays switchable by name and deletable) → `chrome.refresh` → toast → `layout:new_tab` opens a terminal tab in the session (the first tab follows the user's new-tab preference, which can make it an agent or a chooser, so it is not a usable target) and types `setup_commands` into it (last, so a raise there cannot lose the record).
@@ -38,10 +40,11 @@ The from-branch variant (`create_from_branch` → `start_create_from_branch_flow
 
 ```
 plugin.toml         Manifest: id, window entry, stylesheet. No settings keys (Tern rejects unknown keys).
-window.luau         Entry: commands, chrome, flows, listeners. 1315 lines.
+window.luau         Entry: commands, chrome, flows, listeners, sidebar canvas. 1786 lines.
 lib/config.luau     Settings precedence (string settings and setup command lists), path helpers, branch validation/slug.
 lib/git.luau        All git subprocesses; callback-style, no window handles.
 lib/store.luau      Workspace records + in-memory mirror + KV persistence.
+lib/sidebar.luau    Sessions sidebar view builder (pure tern.ui tree).
 workspace.css       Styles status segments and the Files pane button.
 ```
 `.agents/skills/` (61 skills), `.claude/skills/` (61 symlinks into `.agents/skills/`), and `skills-lock.json` are local third-party agent tooling: untracked, with `.agents` and `.claude` ignored via `.git/info/exclude` (skills-lock.json is merely untracked). Never edit, reference, or commit them.
@@ -72,7 +75,7 @@ Debug state lives in `<state>/plugin-data/workspace/kv.json` (`~/Library/Applica
           if cx2 == nil or prompt_err ~= nil or raw == nil then return end
   ```
   Keep this shape when adding steps; do not capture the outer `cx`.
-- **`pcall` guards only Tern surfaces known to throw** (`cx.sessions:list`, `cx.sessions:current`, `cx.sessions:create`, `cx.sessions:close`, `tern.kv.get`, `tern.kv.set`, `tern.fs.read`, `tern.json.decode`, `tern.fs.mkdir`). A failed process run is not an exception: check `result.status`, then build the message with `git.error_message`; only a spawn failure raises, which `run_git` absorbs.
+- **`pcall` guards only Tern surfaces known to throw** (`cx.sessions:list`, `cx.sessions:current`, `cx.sessions:create`, `cx.sessions:close`, `cx.sessions:switch`, `cx.session:sessions/tabs/panes/tab_of/layout`, `cx.agents:list`, `cx.canvas:open/set/list`, `cx.layout:close`, `tern.kv.get`, `tern.kv.set`, `tern.fs.read`, `tern.json.decode`, `tern.fs.mkdir`). A failed process run is not an exception: check `result.status`, then build the message with `git.error_message`; only a spawn failure raises, which `run_git` absorbs.
 - **Chrome renderers are pure and fast.** `tern.chrome.status`/`tern.chrome.widget` callbacks must read only the in-memory store (`store.list()`, `store.get`) — the store comment cites a 4 ms budget — and return plain tables; they never prompt, run git, or hit the filesystem.
 - **Naming**: snake_case for functions, locals, and record fields (`repo_root`, `session_name`, `base_branch`); SCREAMING_CASE locals for module constants (`WIDGET_ID`, `KV_KEY`, `GIT_TIMEOUT_MS`, `MAX_CARD_WORKSPACES`); types are PascalCase (`WorkspaceRecord`, `Effective`, `PickItem`). Section comments (`-- Commands`, `-- Status bar segments`, `-- Session lifecycle listeners`) separate blocks in `window.luau`.
 - **`cx:prompt`/`cx:pick` return a future**; consume with `:next(fn)` and treat `err ~= nil` or `choice == nil` as cancel. Pick items are `{ id, label, detail?, group?, icon?, current? }`; the destructive pickers (delete, force) list Cancel first and act only on an explicit non-cancel `choice.id`, so an unknown id is a no-op. A list-valued setting is edited by a picker that reopens after each change (`edit_setup_commands`), since `cx:prompt` has a single-line field.
@@ -86,10 +89,11 @@ Debug state lives in `<state>/plugin-data/workspace/kv.json` (`~/Library/Applica
 | Path | Role |
 | --- | --- |
 | `plugin.toml` | Manifest; `window = "window.luau"`, `styles = ["workspace.css"]`, no settings keys |
-| `window.luau` | Entry point imported per window: `tern.command` (create/create_from_branch/delete/switch/configure), `tern.files.button`, `tern.chrome.status`, `tern.chrome.widget(WIDGET_ID = "workspaces", ...)`, the `edit_setup_commands` list editor, `tern.on("widget_action" | "window_start" | "focus" | "tab_created" | "tab_closed" | "pane_created" | "pane_closed" | "cwd" | "session_ended")` |
+| `window.luau` | Entry point imported per window: `tern.command` (create/create_from_branch/delete/switch/configure/sidebar), `tern.files.button`, `tern.chrome.status`, `tern.chrome.widget(WIDGET_ID = "workspaces", ...)`, the `edit_setup_commands` list editor, the sessions sidebar's canvas lifecycle (open/close/follow/discover/refresh around `cx.canvas`), `tern.on("widget_action" | "canvas_action" | "window_start" | "focus" | "tab_created" | "tab_closed" | "pane_created" | "pane_closed" | "cwd" | "session_ended" | "agent_state" | "agent_finished")` |
 | `lib/config.luau` | `config.DEFAULTS = { location = "~/workspaces" }`, `config.MAX_SETUP_COMMANDS`, `load_for_repo` (with each value's source), `load_global`, the per-repo and global setters and clearers, `setup_command_list`, `validate_branch_name`, `resolve_workspace_dir`, `expand_location` |
 | `lib/git.luau` | `run_git` (spawn guard), `resolve_repo_root`, `resolve_base_branch` (auto-detect: `origin/HEAD` → `main` → `master` → `HEAD`), `list_branches` (local branches newest-first, with the worktree each is checked out at), `create_worktree`, `worktree_error`, `error_message` (prefers git's `fatal:`/`error:` line: `worktree add` writes progress to stderr first), `remove_worktree` (returns `is_dirty` by matching stderr), `delete_branch` |
 | `lib/store.luau` | `WorkspaceRecord` type, `reload/upsert/remove/list/get/count/find_by_session/find_by_cwd/find_by_branch/bind_session/clear_session`; `upsert` keeps `created_at` above every stored record because `tern.now()` is monotonic per process |
+| `lib/sidebar.luau` | `SessionInput`/`AgentState` types, `sidebar.build(sessions) -> Node`, `sidebar.UNKNOWN_LABEL`; groups by repo root into keyed collapsible cards, rows keyed `sess-<id>` with `actions.click = "switch"` patched onto `ui.list` children |
 | `workspace.css` | Only styling; segments and Files pane button |
 | `tern.d.luau` | Generated, gitignored; regenerate with `tern plugin types .` |
 
@@ -107,5 +111,6 @@ Debug state lives in `<state>/plugin-data/workspace/kv.json` (`~/Library/Applica
 - To verify a change: `tern plugin link "$PWD"` once, edit, run `tern plugin reload` (or Palette › Reload plugins) with `STENCIL_LOG=warn,tern::plugin=debug`, then exercise the command in a window and read the toast/log. `tern plugin list` proves only that the manifest parsed.
 - A headless `tern serve`/`tern shot` document does not load window plugins — its palette holds no plugin command — so drive a change in a real window opened with `tern --control EP`, then read the panes back with `tern ls --window KEY` and `tern capture --window KEY @focused`. `--dir DIR` only starts a fresh session there, so `cd` the focused pane explicitly first (`tern ctl --control EP run '"cd DIR"'`); in `tern ctl`, `run` and `type` need their text as one quoted argument, while `palette <query>` takes the rest of the line. `tern plugin list` shows the daemon's loaded set and never covers a window entry that failed to load: that error appears only in `~/Library/Logs/Tern/tern.log`. A plugin overlay is driveable through `tern ctl ... state` (its `picker` field carries `mode`, `rows` and the selected row) plus `picker down|up|enter`.
 - Since everything is side-effecting on real repositories, QA means driving the flows against a scratch repo: create (new branch and existing branch), create from branch (a free branch, one already checked out in the main worktree — error toast — and one whose workspace already exists — switches), a name collision for the session suffix, delete with a clean worktree, delete with a dirty worktree (the second `--force` prompt), and delete with the branch kept vs deleted.
-- Regression-sensitive invariants to re-check by hand: settings precedence in `lib/config.luau:291-360`, empty-string-means-auto-detect (and empty-list-means-run-nothing), `store.upsert` ordering, `id` = `sha256(path):sub(1,16)`, that chrome renderers stay disk-free, and that `creating_branch` is cleared on every exit of the create flow.
+- The sidebar needs its own drive in that window: toggle it open (a `tern ctl ... shot` layout gives the row rects to `click X Y`), check the repo groups and the current marker, click a row and watch the session switch and the sidebar follow into the new session, drag the divider and toggle close/open to check the width is kept, prompt an agent tab and watch its row go `working`, and reload the plugin to check the persisted canvas is adopted and fed again.
+- Regression-sensitive invariants to re-check by hand: settings precedence in `lib/config.luau:291-360`, empty-string-means-auto-detect (and empty-list-means-run-nothing), `store.upsert` ordering, `id` = `sha256(path):sub(1,16)`, that chrome renderers stay disk-free, that `creating_branch` is cleared on every exit of the create flow, and that the sidebar's click handling reads `ev.owner` (not the in-memory pane set, which is empty until the first refresh cycle after a reload).
 - Documented failure modes worth consulting before debugging (README "Limits"): configured base branch must exist or creation reports an error instead of falling back; a `git` that cannot be started is reported instead of failing the window; a worktree moved by hand leaves a stale record whose session still opens and whose delete prunes the missing worktree.

@@ -3,6 +3,7 @@
 local config = require("./lib/config")
 local git = require("./lib/git")
 local store = require("./lib/store")
+local sidebar = require("./lib/sidebar")
 
 type WorkspaceRecord = store.WorkspaceRecord
 
@@ -1069,6 +1070,411 @@ local function start_configure_flow(cx: WindowCx): ()
 	end)
 end
 
+-- Sessions sidebar: a `tern.canvas` pane this window owns and feeds from window
+-- Lua. It groups every session by repository, shows the states of the agent
+-- (omp) tabs each session holds, and switches sessions on a click. The canvas
+-- lives in a tab of one session, so `follow_sidebar` re-opens one wherever the
+-- window goes; `lib/sidebar` builds the view itself, pure.
+
+local SIDEBAR_TITLE = "Sessions"
+local SIDEBAR_ABOUT =
+	"Sessions grouped by repository, with the states of their agent tabs. Click a session to switch to it."
+local SIDEBAR_DEFAULT_RATIO = 0.22
+local SIDEBAR_REFRESH_MS = 60
+--- A pane fresh from `cx.canvas:open` is not yet addressable by `cx.canvas:set`
+--- (it answers "pane is not a canvas" until the pane registers). The first
+--- refresh after that window feeds it; until then it shows the view `open` drew.
+local SIDEBAR_SETTLE_MS = 500
+
+-- Canvas panes this window feeds. Canvases persist reloads and restarts while
+-- window state does not, so `discover_sidebar` refills this on every cycle.
+local sidebar_panes: { [number]: boolean } = {}
+-- True while the sidebar should re-open in whatever session the window shows.
+local sidebar_follow = false
+-- The share of its split the sidebar last had, so a re-open keeps the width.
+local sidebar_ratio: number? = nil
+-- cwd -> repository root once git answered; false is a settled "no repository".
+local sidebar_repo: { [string]: (string | false)? } = {}
+local sidebar_repo_pending: { [string]: boolean } = {}
+-- When each pane's canvas opened, to skip the first `set` on a fresh pane.
+local sidebar_opened_at: { [number]: number } = {}
+local sidebar_refresh_due = false
+
+local refresh_sidebar: (cx: WindowCx) -> ()
+local discover_sidebar: (cx: WindowCx) -> ()
+
+--- The repository a directory belongs to, for grouping: a recorded workspace
+--- answers from the store, a directory git already answered comes from the
+--- cache, and an unknown one starts `git rev-parse`, the sidebar re-rendering
+--- when it lands. nil keeps the session ungrouped until then.
+local function resolve_sidebar_repo(cwd: string): string?
+	local cached = sidebar_repo[cwd]
+	if cached ~= nil then
+		if cached == false then
+			return nil
+		end
+		return cached
+	end
+	local rec = store.find_by_cwd(cwd)
+	if rec ~= nil then
+		sidebar_repo[cwd] = rec.repo_root
+		return rec.repo_root
+	end
+	if sidebar_repo_pending[cwd] then
+		return nil
+	end
+	sidebar_repo_pending[cwd] = true
+	git.resolve_repo_root(cwd, function(repo_root: string?, _repo_err: string?, cx1: WindowCx?)
+		sidebar_repo_pending[cwd] = nil
+		sidebar_repo[cwd] = if repo_root ~= nil then repo_root else false
+		if cx1 ~= nil then
+			refresh_sidebar(cx1)
+		end
+	end)
+	return nil
+end
+
+--- Every session as the sidebar draws it: its repository root and the states of
+--- its agent tabs. A parked pane has no tab, so a parked agent joins no session
+--- until it is dealt back into one. A cwd that does not exist locally (a remote
+--- session's path) is never handed to git.
+local function collect_sidebar(cx: WindowCx): { sidebar.SessionInput }
+	local ok_s, raw_sessions = pcall(function()
+		return cx.session:sessions()
+	end)
+	local sessions: { SessionInfo } = if ok_s and type(raw_sessions) == "table" then raw_sessions else {}
+	local ok_t, raw_tabs = pcall(function()
+		return cx.session:tabs()
+	end)
+	local tabs: { TabInfo } = if ok_t and type(raw_tabs) == "table" then raw_tabs else {}
+	local ok_p, raw_panes = pcall(function()
+		return cx.session:panes()
+	end)
+	local panes: { PaneInfo } = if ok_p and type(raw_panes) == "table" then raw_panes else {}
+
+	local tab_session: { [number]: number } = {}
+	local tab_cwd: { [number]: string } = {}
+	for _, tab in tabs do
+		tab_session[tab.id] = tab.session
+		if tab.cwd ~= nil and tab.cwd ~= "" then
+			tab_cwd[tab.id] = tab.cwd
+		end
+	end
+
+	local pane_session: { [number]: number } = {}
+	local pane_cwd: { [number]: string } = {}
+	for _, pane in panes do
+		local tab = pane.tab
+		if tab ~= nil then
+			local session = tab_session[tab]
+			if session ~= nil then
+				pane_session[pane.pane] = session
+				if pane.cwd ~= nil and pane.cwd ~= "" and pane_cwd[session] == nil then
+					pane_cwd[session] = pane.cwd
+				end
+			end
+		end
+	end
+
+	local agent_states: { [number]: { sidebar.AgentState } } = {}
+	local ok_a, raw_agents = pcall(function()
+		return cx.agents:list()
+	end)
+	if ok_a and type(raw_agents) == "table" then
+		for _, agent in raw_agents do
+			local session = pane_session[agent.pane]
+			if session ~= nil then
+				local states = agent_states[session]
+				if states == nil then
+					states = {}
+					agent_states[session] = states
+				end
+				table.insert(states, agent.state)
+			end
+		end
+	end
+
+	local out: { sidebar.SessionInput } = {}
+	for _, session in sessions do
+		local rep: string? = nil
+		for _, tab_id in session.tabs do
+			local cwd = tab_cwd[tab_id]
+			if cwd ~= nil then
+				rep = cwd
+				break
+			end
+		end
+		if rep == nil then
+			rep = pane_cwd[session.id]
+		end
+		local repo_root: string? = nil
+		if rep ~= nil and tern.fs.exists(rep) then
+			repo_root = resolve_sidebar_repo(rep)
+		end
+		table.insert(out, {
+			id = session.id,
+			name = session.name,
+			current = session.current,
+			locked = session.locked,
+			tabs = #session.tabs,
+			repo_root = repo_root,
+			agents = agent_states[session.id] or {},
+			workspace = store.find_by_session(session.id, session.name) ~= nil,
+		})
+	end
+	return out
+end
+
+--- The share of its parent split a pane takes: `ratio` as the first child,
+--- `1 - ratio` as the second. A pane deeper in the tree reports its own split,
+--- which is the share a re-open reproduces.
+local function pane_share(node: TabTree, pane: number): number?
+	local first = node[1]
+	if first == nil then
+		return nil
+	end
+	local ratio = if node.ratio ~= nil then node.ratio else 0.5
+	if first.pane == pane then
+		return ratio
+	end
+	local second = node[2]
+	if second ~= nil and second.pane == pane then
+		return 1 - ratio
+	end
+	local nested = pane_share(first, pane)
+	if nested ~= nil then
+		return nested
+	end
+	if second ~= nil then
+		return pane_share(second, pane)
+	end
+	return nil
+end
+
+--- Reads the width the user left the sidebar at, so a re-open keeps it: the
+--- share of a canvas in the session the window shows (the one the user just
+--- resized), else of any canvas this window feeds.
+local function remember_sidebar_ratio(cx: WindowCx): ()
+	local current_tabs: { [number]: boolean } = {}
+	local ok_c, raw_sessions = pcall(function()
+		return cx.session:sessions()
+	end)
+	if ok_c and type(raw_sessions) == "table" then
+		for _, session in raw_sessions do
+			if session.current then
+				for _, tab_id in session.tabs do
+					current_tabs[tab_id] = true
+				end
+			end
+		end
+	end
+	local share_current: number? = nil
+	local share_any: number? = nil
+	for pane in pairs(sidebar_panes) do
+		local ok_t, tab = pcall(function()
+			return cx.session:tab_of(pane)
+		end)
+		if ok_t and tab ~= nil then
+			local ok_l, layout = pcall(function()
+				return cx.session:layout(tab)
+			end)
+			if ok_l and layout ~= nil then
+				local share = pane_share(layout.root, pane)
+				if share ~= nil and share > 0 and share < 1 then
+					share_any = share
+					if current_tabs[tab] then
+						share_current = share
+					end
+				end
+			end
+		end
+	end
+	local best = if share_current ~= nil then share_current else share_any
+	if best ~= nil then
+		sidebar_ratio = best
+	end
+end
+
+--- Rebuilds the sidebar view and feeds it to every canvas this window owns.
+function refresh_sidebar(cx: WindowCx): ()
+	local view = sidebar.build(collect_sidebar(cx))
+	local now = tern.now()
+	for pane in pairs(sidebar_panes) do
+		if now - (sidebar_opened_at[pane] or 0) < SIDEBAR_SETTLE_MS then
+			continue
+		end
+		local ok, err = pcall(function()
+			cx.canvas:set(pane, { view = view })
+		end)
+		if not ok then
+			-- A canvas that stopped taking updates (its pane closed mid-render) is
+			-- not something the user can act on; drop it and keep feeding the rest.
+			sidebar_panes[pane] = nil
+			sidebar_opened_at[pane] = nil
+			tern.log.warn("workspace: sidebar update failed", pane, tostring(err))
+		end
+	end
+	remember_sidebar_ratio(cx)
+end
+
+--- Opens the sidebar as a right split of the focused pane, at the width it last
+--- had or a default, and adopts the new canvas pane. `announce` toasts a
+--- failure; the follow-in only logs it and stops following.
+local function open_sidebar(cx: WindowCx, announce: boolean): ()
+	local view = sidebar.build(collect_sidebar(cx))
+	local ratio = sidebar_ratio
+	if ratio == nil or ratio <= 0 or ratio >= 1 then
+		ratio = SIDEBAR_DEFAULT_RATIO
+	end
+	local ok, pane, open_err = pcall(function()
+		return cx.canvas:open({
+			title = SIDEBAR_TITLE,
+			view = view,
+			about = SIDEBAR_ABOUT,
+			dir = "right",
+			ratio = ratio,
+			focus = false,
+		})
+	end)
+	if not ok or pane == nil then
+		sidebar_follow = false
+		local reason = if open_err ~= nil then tostring(open_err) else "canvas unavailable"
+		if announce then
+			cx:toast("error", "Could not open the sessions sidebar", reason)
+		else
+			tern.log.warn("workspace: sidebar open failed", reason)
+		end
+		return
+	end
+	sidebar_panes[pane] = true
+	sidebar_opened_at[pane] = tern.now()
+	sidebar_follow = true
+	-- The view `open` drew came from whatever the collect knew then, and the
+	-- first refresh inside the settle window is skipped; one refresh after it
+	-- lands the answers that arrived meanwhile (repository roots, agents).
+	tern.timer(SIDEBAR_SETTLE_MS, function(cx1: WindowCx?)
+		if cx1 ~= nil and next(sidebar_panes) ~= nil then
+			refresh_sidebar(cx1)
+		end
+	end)
+end
+
+--- Closes every sidebar canvas this window feeds, remembering the width first.
+local function close_sidebar(cx: WindowCx): ()
+	remember_sidebar_ratio(cx)
+	for pane in pairs(sidebar_panes) do
+		local ok, err = pcall(function()
+			cx.layout:close(pane)
+		end)
+		if not ok then
+			tern.log.warn("workspace: sidebar close failed", pane, tostring(err))
+		end
+	end
+	sidebar_panes = {}
+	sidebar_opened_at = {}
+	sidebar_follow = false
+end
+
+--- Whether one of this window's canvases sits in a tab of `session_id`.
+local function sidebar_in_session(cx: WindowCx, session_id: number): boolean
+	local sidebar_tabs: { [number]: boolean } = {}
+	for pane in pairs(sidebar_panes) do
+		local ok, tab = pcall(function()
+			return cx.session:tab_of(pane)
+		end)
+		if ok and tab ~= nil then
+			sidebar_tabs[tab] = true
+		end
+	end
+	local ok, tabs = pcall(function()
+		return cx.session:tabs()
+	end)
+	if not ok or type(tabs) ~= "table" then
+		return false
+	end
+	for _, tab in tabs do
+		if sidebar_tabs[tab.id] and tab.session == session_id then
+			return true
+		end
+	end
+	return false
+end
+
+--- Keeps a sidebar in whatever session the window shows: when none of the fed
+--- canvases lives in the current session, and that session has a tab to split,
+--- one opens there. Sessions without tabs are left alone.
+local function follow_sidebar(cx: WindowCx): ()
+	if not sidebar_follow then
+		return
+	end
+	local ok, raw_sessions = pcall(function()
+		return cx.session:sessions()
+	end)
+	if not ok or type(raw_sessions) ~= "table" then
+		return
+	end
+	for _, session in raw_sessions do
+		if session.current then
+			if #session.tabs > 0 and not sidebar_in_session(cx, session.id) then
+				open_sidebar(cx, false)
+			end
+			return
+		end
+	end
+end
+
+--- Coalesces the burst of events a session switch or an agent turn makes into
+--- one sidebar re-render, a frame later.
+local function schedule_sidebar_refresh(): ()
+	if sidebar_refresh_due then
+		return
+	end
+	sidebar_refresh_due = true
+	tern.timer(SIDEBAR_REFRESH_MS, function(cx: WindowCx?)
+		sidebar_refresh_due = false
+		if cx == nil then
+			return
+		end
+		discover_sidebar(cx)
+		follow_sidebar(cx)
+		if next(sidebar_panes) ~= nil then
+			refresh_sidebar(cx)
+		end
+	end)
+end
+
+--- Merges canvases this plugin owns into the tracked set. Canvases persist
+--- reloads and daemon restarts, but a fresh window's replicas can arrive after
+--- `window_start`, so this runs on every refresh cycle, not only at startup.
+function discover_sidebar(cx: WindowCx): ()
+	local ok, canvases = pcall(function()
+		return cx.canvas:list()
+	end)
+	if not ok or type(canvases) ~= "table" then
+		tern.log.warn("workspace: canvas list failed", tostring(canvases))
+		return
+	end
+	local found = false
+	for _, canvas in canvases do
+		if canvas.owner == tern.plugin.id then
+			sidebar_panes[canvas.pane] = true
+			found = true
+		end
+	end
+	if found then
+		sidebar_follow = true
+	end
+end
+
+--- Feeds whatever the window starts with: adopted canvases above, and a first
+--- render so a persisted canvas shows current state instead of its last frame.
+local function adopt_sidebar(cx: WindowCx): ()
+	discover_sidebar(cx)
+	if next(sidebar_panes) ~= nil then
+		refresh_sidebar(cx)
+	end
+end
+
 -- Commands
 tern.command({
 	id = "create",
@@ -1119,6 +1525,21 @@ tern.command({
 	icon = "sliders",
 	run = function(cx)
 		start_configure_flow(cx)
+	end,
+})
+
+tern.command({
+	id = "sidebar",
+	title = "Toggle sessions sidebar",
+	icon = "sidebar",
+	run = function(cx)
+		sync_current_session(cx)
+		discover_sidebar(cx)
+		if next(sidebar_panes) ~= nil then
+			close_sidebar(cx)
+		else
+			open_sidebar(cx, true)
+		end
 	end,
 })
 
@@ -1252,39 +1673,114 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx)
 	return false
 end)
 
+-- Sidebar clicks: the row's key names the clicked node, so `sess-<id>` picks
+-- the session to switch to.
+tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean
+	-- The event carries its canvas's owner, so a click is handled even before a
+	-- refresh cycle has re-adopted the canvases after a reload or restart.
+	if ev.owner ~= tern.plugin.id or ev.act ~= "switch" then
+		return false
+	end
+	if not sidebar_panes[ev.pane] then
+		sidebar_panes[ev.pane] = true
+		sidebar_follow = true
+	end
+	local session_id = tonumber(string.match(ev.node, "sess%-(%d+)"))
+	local ok, raw_sessions = pcall(function()
+		return cx.session:sessions()
+	end)
+	local target: SessionInfo? = nil
+	if ok and type(raw_sessions) == "table" then
+		for _, session in raw_sessions do
+			if (session_id ~= nil and session.id == session_id)
+				or (session_id == nil and session.name == ev.text)
+			then
+				target = session
+				break
+			end
+		end
+	end
+	if target == nil then
+		-- Our row, gone between renders: consume the click rather than toasting
+		-- that nothing handles it.
+		tern.log.warn("workspace: sidebar click matched no session", ev.node, tostring(ev.text))
+		return true
+	end
+	local ok_switch, switch_err = pcall(function()
+		cx.sessions:switch(target.id)
+	end)
+	if not ok_switch then
+		cx:toast("error", "Could not switch session", tostring(switch_err))
+		return true
+	end
+	sync_current_session(cx)
+	discover_sidebar(cx)
+	follow_sidebar(cx)
+	if next(sidebar_panes) ~= nil then
+		refresh_sidebar(cx)
+	end
+	return true
+end)
+
 -- Session lifecycle listeners
 tern.on("window_start", function(cx: WindowCx)
 	store.reload()
 	sync_current_session(cx)
+	adopt_sidebar(cx)
 	tern.chrome.refresh()
 end)
 
 tern.on("focus", function(_ev: FocusEvent, cx: WindowCx)
 	sync_current_session(cx)
+	schedule_sidebar_refresh()
 end)
 
 tern.on("tab_created", function(_ev: any, cx: WindowCx)
 	sync_current_session(cx)
+	schedule_sidebar_refresh()
 end)
 
 tern.on("tab_closed", function(_ev: any, cx: WindowCx)
 	sync_current_session(cx)
+	schedule_sidebar_refresh()
 end)
 
 tern.on("pane_created", function(_ev: any, cx: WindowCx)
 	sync_current_session(cx)
+	schedule_sidebar_refresh()
 end)
 
-tern.on("pane_closed", function(_ev: any, cx: WindowCx)
+tern.on("pane_closed", function(ev: PaneEvent, cx: WindowCx)
+	if sidebar_panes[ev.pane] ~= nil then
+		sidebar_panes[ev.pane] = nil
+		sidebar_opened_at[ev.pane] = nil
+		-- The last canvas going means the sidebar is closed, not that it should
+		-- re-open in the next session the window shows.
+		if next(sidebar_panes) == nil then
+			sidebar_follow = false
+		end
+	end
 	sync_current_session(cx)
+	schedule_sidebar_refresh()
 end)
 
 tern.on("cwd", function(_ev: CwdEvent, cx: WindowCx)
 	sync_current_session(cx)
+	schedule_sidebar_refresh()
 end)
 
 tern.on("session_ended", function(ev: SessionEndedEvent, cx: WindowCx)
 	store.clear_session(ev.session)
 	sync_current_session(cx)
 	tern.chrome.refresh()
+	schedule_sidebar_refresh()
+end)
+
+-- Agent tab state: the sidebar's per-session status lines.
+tern.on("agent_state", function(_ev: AgentStateEvent, _cx: WindowCx)
+	schedule_sidebar_refresh()
+end)
+
+tern.on("agent_finished", function(_ev: AgentFinishedEvent, _cx: WindowCx)
+	schedule_sidebar_refresh()
 end)

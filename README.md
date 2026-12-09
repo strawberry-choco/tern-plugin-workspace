@@ -6,8 +6,9 @@ the workspace closes the session and removes the directory from the same menu.
 
 The plugin has no host half. It runs in each Tern window, shells out to `git`
 with `tern.process.run`, and keeps its data in Tern's own key/value store for the
-plugin. Everything it shows is Tern chrome: palette commands, status segments,
-the widget bar, and a button in the Files pane.
+plugin. Everything it shows is Tern UI: palette commands, status segments,
+the widget bar, a button in the Files pane, and a canvas sidebar with every
+session grouped by repository.
 
 Requirements: Tern on macOS, Linux or Windows, and `git` on `PATH`.
 
@@ -43,6 +44,7 @@ Everything lives in one palette group, `Workspaces`:
 | Delete workspace | | Asks which workspace, confirms, then removes it |
 | Switch workspace | | Lists known workspaces and shows the chosen one |
 | Configure workspace settings | | Edits the base branch, the setup commands and the workspace location |
+| Toggle sessions sidebar | | Opens a session list beside the focused pane, grouped by repository (see below) |
 
 Three more places run the same flows:
 
@@ -59,6 +61,28 @@ Three more places run the same flows:
 
 The widget is what stands in for a button on Tern's tab bar: the plugin API
 exposes text and segments for tabs, not per-tab controls.
+
+## Sessions sidebar
+
+`Toggle sessions sidebar` opens a canvas pane as a right split of the focused
+pane: every session in the window under one collapsible card per repository
+(the repository's name as the card's head), sessions whose repository cannot be
+resolved under a last `No repository` card. Each row shows the session's name,
+its tab count, and the states of its agent (omp) tabs — how many work, wait for
+input, sit idle or have exited — right-aligned, in the state's color. The
+session the window shows is the bold one with the tree icon. Click a row to
+switch to that session.
+
+The sidebar follows the window: switching to a session without one re-opens it
+there at the width it last had (drag the divider and re-open to change it), and
+closing it by hand in one session leaves the others alone. The pane is a Tern
+canvas — it persists reloads and restarts, takes no keyboard input (clicks
+only), and is fed by the window: repository roots are resolved with `git
+rev-parse` from each session's first tab's directory, remembered per directory,
+and a workspace session answers from the recorded repository without running
+git. Parked agent tabs belong to no session while parked, and a session on a
+remote host lands in `No repository`, since the plugin resolves repositories on
+the machine it runs on.
 
 ## Creating a workspace
 
@@ -215,7 +239,8 @@ leaves the worktree and the session gone and reports the reason in the toast.
 | Path | Contents |
 | --- | --- |
 | `plugin.toml` | Manifest: id `workspace`, window entry, one style sheet |
-| `window.luau` | Commands, chrome registration, the create/delete/switch/configure flows |
+| `window.luau` | Commands, chrome registration, the create/delete/switch/configure flows, the sessions sidebar canvas |
+| `lib/sidebar.luau` | The sessions sidebar's view: sessions, repositories and agent states as one `tern.ui` tree |
 | `lib/config.luau` | Settings, path and branch validation, worktree path resolution |
 | `lib/store.luau` | Workspace records, with an in-memory copy for the chrome formatters |
 | `lib/git.luau` | `git` calls: repo root, base branch, worktree add/remove/prune, branch delete |
@@ -243,6 +268,12 @@ opening a window and reading the log rather than by `tern plugin list`.
   same path on the local machine.
 - The base branch must exist in the repository; a configured branch that does not
   is reported, with the scope that named it, instead of falling back.
+- The sidebar is a pane in the current session's tab, not window chrome: it
+  follows the window by re-opening in each session it shows, and takes clicks
+  only (a Tern canvas has no keyboard input).
+- Two windows on one Tern each feed the sidebar canvas they show, so the
+  current-session marker can briefly name the other window's session; the rows
+  and statuses themselves agree.
 - Records point at a path. Moving or renaming a worktree by hand leaves the
   record stale: the session can still be opened, and delete prunes the missing
   worktree from git's list.
