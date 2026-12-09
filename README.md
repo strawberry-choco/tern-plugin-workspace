@@ -39,6 +39,7 @@ Everything lives in one palette group, `Workspaces`:
 | Command | Key | What it does |
 | --- | --- | --- |
 | Create workspace | `ctrl+alt+shift+w` | Asks for a name, makes the worktree, opens the session |
+| Create workspace from branch | | Lists the repository's local branches and opens the chosen one as a workspace |
 | Delete workspace | | Asks which workspace, confirms, then removes it |
 | Switch workspace | | Lists known workspaces and shows the chosen one |
 | Configure workspace settings | | Edits the base branch, the setup commands and the workspace location |
@@ -80,6 +81,15 @@ recorded workspace, the command switches to it instead of failing.
 
 While `git worktree add` runs, the status segment and the widget show
 `Creating <branch>`, since that call is the flow's only slow step.
+
+`Create workspace from branch` skips the name prompt: it lists the repository's
+local branches, newest first with each branch's tip, and makes the workspace for
+the chosen one through those same steps — the same location, session name,
+record and setup commands. Git refuses a second worktree for a branch that is
+checked out somewhere, so those branches sit in their own group in the list:
+picking one switches to the recorded workspace for it, or reports where the
+branch is checked out. Remote branches are not listed; fetch or check one out
+first.
 
 ## Settings
 

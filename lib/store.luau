@@ -185,6 +185,21 @@ function store.find_by_cwd(cwd: string?): WorkspaceRecord?
 	end
 	return best
 end
+--- The newest recorded workspace for one branch of one repository. Git checks a branch out in
+--- at most one worktree, so at most one record is live; a stale one (its worktree moved or
+--- re-made by hand) sorts after any live record.
+function store.find_by_branch(repo_root: string, branch: string): WorkspaceRecord?
+	ensure_loaded()
+	local best: WorkspaceRecord? = nil
+	for _, rec in pairs(records) do
+		if rec.repo_root == repo_root and rec.branch == branch then
+			if best == nil or rec.created_at > best.created_at then
+				best = rec
+			end
+		end
+	end
+	return best
+end
 
 function store.bind_session(id: string, session_id: number, session_name: string): ()
 	ensure_loaded()

@@ -182,6 +182,78 @@ function git.resolve_base_branch(
 	)
 end
 
+--- A local branch, for the from-branch create flow: `checked_out_at` is the worktree the
+--- branch is checked out in, if any (git refuses a second worktree for it), and `when` and
+--- `subject` describe its tip for the picker.
+export type Branch = {
+	name: string,
+	checked_out_at: string?,
+	when: string?,
+	subject: string?,
+}
+
+--- Lists the repository's local branches, newest tip first. Branch names cannot contain
+--- whitespace, so a tab-separated for-each-ref line splits cleanly; a subject may contain tabs,
+--- and only the first two are separators.
+function git.list_branches(
+	repo_root: string,
+	cb: (branches: { Branch }?, err: string?, cx: WindowCx?) -> ()
+): ()
+	run_git(
+		{ "git", "-C", repo_root, "worktree", "list", "--porcelain" },
+		function(wt_res, cx)
+			if wt_res.status ~= 0 then
+				cb(nil, error_message(wt_res, "git worktree list failed"), cx)
+				return
+			end
+			local checked_out: { [string]: string } = {}
+			local current_path: string? = nil
+			for line in string.gmatch(wt_res.stdout, "[^\r\n]+") do
+				local worktree = string.match(line, "^worktree (.+)$")
+				if worktree ~= nil then
+					current_path = trim(worktree)
+				else
+					local branch = string.match(line, "^branch refs/heads/(.+)$")
+					if branch ~= nil and current_path ~= nil then
+						checked_out[branch] = current_path
+					end
+				end
+			end
+
+			run_git(
+				{
+					"git",
+					"-C",
+					repo_root,
+					"for-each-ref",
+					"--sort=-committerdate",
+					"--format=%(refname:short)\t%(committerdate:relative)\t%(subject)",
+					"refs/heads",
+				},
+				function(ref_res, cx2)
+					if ref_res.status ~= 0 then
+						cb(nil, error_message(ref_res, "git for-each-ref failed"), cx2)
+						return
+					end
+					local branches: { Branch } = {}
+					for line in string.gmatch(ref_res.stdout, "[^\r\n]+") do
+						local name, when, subject = string.match(line, "^(.-)\t(.-)\t(.*)$")
+						if name ~= nil and name ~= "" then
+							table.insert(branches, {
+								name = name,
+								checked_out_at = checked_out[name],
+								when = if when ~= "" then when else nil,
+								subject = if subject ~= "" then subject else nil,
+							})
+						end
+					end
+					cb(branches, nil, cx2)
+				end
+			)
+		end
+	)
+end
+
 --- Creates a git worktree at `worktree_path` for `branch` (branching from `base_branch` if new).
 function git.create_worktree(
 	repo_root: string,

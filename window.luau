@@ -213,6 +213,122 @@ local function base_branch_detail(effective: config.Effective, err: string?): st
 	return detail .. " · base branch from " .. effective.base_branch_source
 end
 
+--- Where the workspace for `branch_name` would go, or nil after reporting why it cannot: the
+--- location setting is unusable, or the directory already exists — a recorded workspace there is
+--- switched to instead of failing, anything else asks for the setting to change.
+local function resolve_free_worktree_dir(
+	cx: WindowCx,
+	effective_cfg: config.Effective,
+	repo_root: string,
+	branch_name: string
+): string?
+	local worktree_path, path_err =
+		config.resolve_workspace_dir(effective_cfg.location, repo_root, branch_name)
+	if worktree_path == nil then
+		cx:toast("error", "Invalid workspace location", path_err or effective_cfg.location)
+		return nil
+	end
+	if tern.fs.exists(worktree_path) then
+		local existing_rec = store.get(tern.sha256(worktree_path):sub(1, 16))
+		if existing_rec ~= nil then
+			open_or_switch_workspace(cx, existing_rec)
+			cx:toast("info", "Switched to existing workspace", existing_rec.name)
+		else
+			cx:toast(
+				"error",
+				"Workspace path already exists",
+				worktree_path .. " · change the Workspace location setting (" .. effective_cfg.location_source .. ")"
+			)
+		end
+		return nil
+	end
+	return worktree_path
+end
+
+--- Makes the worktree, opens its session, records the workspace, and types the setup commands.
+--- `base_branch` names where a NEW `branch_name` starts — `git worktree add` reads it only when
+--- the branch does not exist — and the from-branch flow passes the branch itself, so a branch
+--- that vanished mid-flow fails instead of quietly making a different workspace.
+local function create_workspace(
+	cx: WindowCx,
+	repo_root: string,
+	repo_name: string,
+	effective_cfg: config.Effective,
+	branch_name: string,
+	base_branch: string,
+	worktree_path: string
+): ()
+	set_creating(branch_name)
+	git.create_worktree(repo_root, worktree_path, branch_name, base_branch, function(ok, add_err, cx1)
+		if cx1 == nil then
+			creating_branch = nil
+			return
+		end
+		set_creating(nil)
+		if not ok then
+			cx1:toast("error", "Failed to create workspace", add_err or worktree_path)
+			return
+		end
+
+		local desired_name = repo_name .. "/" .. branch_name
+		local session_name = unique_session_name(cx1, desired_name)
+		-- The worktree exists by now, so a session that fails must not cost the record: it is
+		-- written either way, keeping the workspace switchable by name and deletable.
+		local ok_session, session_or_err = pcall(function()
+			return cx1.sessions:create({
+				name = session_name,
+				cwd = worktree_path,
+			})
+		end)
+		local session: ManagedSession? = if ok_session then session_or_err else nil
+		local bound_name = session_name
+		local bound_id: number? = nil
+		if session ~= nil then
+			bound_name = session.name
+			bound_id = session.id
+		end
+
+		local rec: WorkspaceRecord = {
+			id = tern.sha256(worktree_path):sub(1, 16),
+			name = branch_name,
+			branch = branch_name,
+			path = worktree_path,
+			repo_root = repo_root,
+			repo_name = repo_name,
+			base_branch = base_branch,
+			session_name = bound_name,
+			session_id = bound_id,
+			created_at = math.floor(tern.now()),
+		}
+		local persist_ok, persist_err = pcall(function()
+			store.upsert(rec)
+		end)
+		if not persist_ok then
+			tern.log.warn("workspace: could not store the record", worktree_path, tostring(persist_err))
+			cx1:toast(
+				"error",
+				"Workspace created but not recorded",
+				tostring(persist_err) .. " · the directory " .. worktree_path .. " exists"
+			)
+			return
+		end
+		active_workspace = rec
+		tern.chrome.refresh()
+		if session == nil then
+			tern.log.warn("workspace: session create failed", worktree_path, tostring(session_or_err))
+			cx1:toast(
+				"error",
+				"Workspace created, its session did not open",
+				tostring(session_or_err) .. " · switch to the workspace again to retry"
+			)
+			return
+		end
+		cx1:toast("success", "Workspace created", branch_name .. " → " .. worktree_path)
+		-- Last, so anything this raises cannot lose the record or the session binding.
+		run_setup_commands(cx1, session.id, effective_cfg.setup_commands)
+	end)
+end
+
 -- Create workspace flow:
 -- 1. Resolve git repo root from `start_dir` (or focused pane cwd)
 -- 2. Prompt user for workspace / branch name
@@ -268,26 +384,8 @@ local function start_create_flow(cx: WindowCx, start_dir: string?): ()
 				return
 			end
 
-			local worktree_path, path_err =
-				config.resolve_workspace_dir(effective_cfg.location, repo_root, branch_name)
+			local worktree_path = resolve_free_worktree_dir(cx2, effective_cfg, repo_root, branch_name)
 			if worktree_path == nil then
-				cx2:toast("error", "Invalid workspace location", path_err or effective_cfg.location)
-				return
-			end
-
-			if tern.fs.exists(worktree_path) then
-				local existing_id = tern.sha256(worktree_path):sub(1, 16)
-				local existing_rec = store.get(existing_id)
-				if existing_rec ~= nil then
-					open_or_switch_workspace(cx2, existing_rec)
-					cx2:toast("info", "Switched to existing workspace", existing_rec.name)
-				else
-					cx2:toast(
-						"error",
-						"Workspace path already exists",
-						worktree_path .. " · change the Workspace location setting (" .. effective_cfg.location_source .. ")"
-					)
-				end
 				return
 			end
 
@@ -299,76 +397,124 @@ local function start_create_flow(cx: WindowCx, start_dir: string?): ()
 					cx3:toast("error", "Could not resolve base branch", base_branch_detail(effective_cfg, base_err))
 					return
 				end
+				create_workspace(cx3, repo_root, repo_name, effective_cfg, branch_name, base_branch, worktree_path)
+			end)
+		end)
+	end)
+end
 
-				set_creating(branch_name)
-				git.create_worktree(repo_root, worktree_path, branch_name, base_branch, function(ok, add_err, cx4)
-					if cx4 == nil then
-						creating_branch = nil
-						return
-					end
-					set_creating(nil)
-					if not ok then
-						cx4:toast("error", "Failed to create workspace", add_err or worktree_path)
-						return
-					end
+-- Create workspace from an existing branch flow:
+-- 1. Resolve git repo root from the focused pane cwd
+-- 2. List the repo's local branches, newest first, with the worktree each is checked out at
+-- 3. Pick one: a checked-out branch cannot get a second worktree (git refuses it), so its
+--    recorded workspace is switched to, or its path reported; any other branch gets one
+-- 4. The same create steps run, with the branch itself as the base
+local function start_create_from_branch_flow(cx: WindowCx): ()
+	if tern.runtime.os == "ios" then
+		cx:toast("error", "Workspaces require desktop Tern", "Git worktrees cannot run on iOS")
+		return
+	end
+	sync_current_session(cx)
+	local cwd = focused_cwd(cx)
+	if cwd == nil or cwd == "" then
+		cx:toast("error", "No project directory", "Focus a pane inside a git repository first")
+		return
+	end
 
-					local desired_name = repo_name .. "/" .. branch_name
-					local session_name = unique_session_name(cx4, desired_name)
-					-- The worktree exists by now, so a session that fails must not cost the record: it is
-					-- written either way, keeping the workspace switchable by name and deletable.
-					local ok_session, session_or_err = pcall(function()
-						return cx4.sessions:create({
-							name = session_name,
-							cwd = worktree_path,
-						})
-					end)
-					local session: ManagedSession? = if ok_session then session_or_err else nil
-					local bound_name = session_name
-					local bound_id: number? = nil
-					if session ~= nil then
-						bound_name = session.name
-						bound_id = session.id
-					end
+	git.resolve_repo_root(cwd, function(repo_root, repo_err, cx1)
+		if cx1 == nil then
+			return
+		end
+		if repo_root == nil then
+			cx1:toast("error", "Not a git repository", repo_err or cwd)
+			return
+		end
 
-					local rec: WorkspaceRecord = {
-						id = tern.sha256(worktree_path):sub(1, 16),
-						name = branch_name,
-						branch = branch_name,
-						path = worktree_path,
-						repo_root = repo_root,
-						repo_name = repo_name,
-						base_branch = base_branch,
-						session_name = bound_name,
-						session_id = bound_id,
-						created_at = math.floor(tern.now()),
-					}
-					local persist_ok, persist_err = pcall(function()
-						store.upsert(rec)
-					end)
-					if not persist_ok then
-						tern.log.warn("workspace: could not store the record", worktree_path, tostring(persist_err))
-						cx4:toast(
+		local repo_name = config.basename(repo_root)
+		local effective_cfg = config.load_for_repo(repo_root)
+		git.list_branches(repo_root, function(branches, list_err, cx2)
+			if cx2 == nil then
+				return
+			end
+			if branches == nil then
+				cx2:toast("error", "Could not list branches", list_err or repo_root)
+				return
+			end
+			if #branches == 0 then
+				cx2:toast("info", "No branches to use", "This repository has no local branches yet")
+				return
+			end
+
+			local active_branch = if active_workspace ~= nil then active_workspace.branch else nil
+			local items: { PickItem } = {}
+			for _, branch in branches do
+				local detail: string
+				if branch.checked_out_at ~= nil then
+					detail = "Checked out at " .. clip(branch.checked_out_at, 72)
+				elseif branch.subject ~= nil then
+					detail = clip(
+						if branch.when ~= nil then branch.when .. " · " .. branch.subject else branch.subject,
+						100
+					)
+				elseif branch.when ~= nil then
+					detail = branch.when
+				else
+					detail = "Local branch"
+				end
+				table.insert(items, {
+					id = branch.name,
+					label = branch.name,
+					detail = detail,
+					group = if branch.checked_out_at ~= nil then "Checked out elsewhere" else "Local branches",
+					icon = "branch",
+					current = (active_branch == branch.name),
+				})
+			end
+
+			cx2:pick({
+				placeholder = "Branch of " .. repo_name .. " to open as a workspace",
+				icon = "branch",
+				action = "create",
+				items = items,
+			}):next(function(choice, pick_err, cx3)
+				if cx3 == nil or pick_err ~= nil or choice == nil then
+					return
+				end
+				local branch_name = tostring(choice.id)
+				local picked: git.Branch? = nil
+				for _, branch in branches do
+					if branch.name == branch_name then
+						picked = branch
+						break
+					end
+				end
+				if picked == nil then
+					return
+				end
+
+				if picked.checked_out_at ~= nil then
+					-- The record is matched by branch, not by sha256 of git's path: git spells
+					-- worktree paths physically (/private/tmp) while the record keeps the location
+					-- setting's spelling (/tmp through that symlink), so a path hash misses.
+					local existing_rec = store.find_by_branch(repo_root, branch_name)
+					if existing_rec ~= nil then
+						open_or_switch_workspace(cx3, existing_rec)
+						cx3:toast("info", "Switched to existing workspace", existing_rec.name)
+					else
+						cx3:toast(
 							"error",
-							"Workspace created but not recorded",
-							tostring(persist_err) .. " · the directory " .. worktree_path .. " exists"
+							"Branch is already checked out",
+							branch_name .. " is checked out at " .. picked.checked_out_at
 						)
-						return
 					end
-					active_workspace = rec
-					tern.chrome.refresh()
-					if session == nil then
-						tern.log.warn("workspace: session create failed", worktree_path, tostring(session_or_err))
-						cx4:toast(
-							"error",
-							"Workspace created, its session did not open",
-							tostring(session_or_err) .. " · switch to the workspace again to retry"
-						)
-						return
-					end
-					cx4:toast("success", "Workspace created", branch_name .. " → " .. worktree_path)
-					-- Last, so anything this raises cannot lose the record or the session binding.
-					run_setup_commands(cx4, session.id, effective_cfg.setup_commands)
-				end)
+					return
+				end
+
+				local worktree_path = resolve_free_worktree_dir(cx3, effective_cfg, repo_root, branch_name)
+				if worktree_path == nil then
+					return
+				end
+				create_workspace(cx3, repo_root, repo_name, effective_cfg, branch_name, branch_name, worktree_path)
 			end)
 		end)
 	end)
@@ -956,6 +1102,15 @@ tern.command({
 	keys = { "ctrl+alt+shift+w" },
 	run = function(cx)
 		start_create_flow(cx, nil)
+	end,
+})
+
+tern.command({
+	id = "create_from_branch",
+	title = "Create workspace from branch",
+	icon = "branch",
+	run = function(cx)
+		start_create_from_branch_flow(cx)
 	end,
 })
 
