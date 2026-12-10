@@ -5,12 +5,21 @@ local config = require("./config")
 local git = {}
 
 local GIT_TIMEOUT_MS = 30000
+-- `worktree add` checks a whole tree out and `worktree remove` deletes one: a monorepo
+-- worktree runs to gigabytes, and the delete alone measured ~22 s here, well past the
+-- read-query budget. A killed remove leaves a half-deleted worktree, so these two get a
+-- budget sized for the work instead.
+local WORKTREE_TIMEOUT_MS = 300000
 
 --- Runs a git command; a spawn failure (no `git` on PATH, iOS) raises instead of producing a
 --- result, so it is turned into one here and every caller keeps using its `(value, err, cx)` shape.
-local function run_git(argv: { string }, cb: (result: ProcessResult, cx: WindowCx?) -> ()): ()
+local function run_git(
+	argv: { string },
+	cb: (result: ProcessResult, cx: WindowCx?) -> (),
+	timeout_ms: number?
+): ()
 	local ok, spawn_err = pcall(function()
-		tern.process.run(argv, { timeout_ms = GIT_TIMEOUT_MS }, cb)
+		tern.process.run(argv, { timeout_ms = if timeout_ms ~= nil then timeout_ms else GIT_TIMEOUT_MS }, cb)
 	end)
 	if ok then
 		return
@@ -294,7 +303,7 @@ function git.create_worktree(
 					)
 					cb(false, worktree_error(add_res, worktree_path), cx2)
 				end
-			end)
+			end, WORKTREE_TIMEOUT_MS)
 		end
 	)
 end
@@ -333,8 +342,19 @@ function git.remove_worktree(
 			or string.find(stderr_lower, "contains modified", 1, true) ~= nil
 			or string.find(stderr_lower, "use --force", 1, true) ~= nil
 		)
+		if res.timed_out then
+			-- Deleting a tree this big is minutes of work on a loaded machine; a kill
+			-- halfway leaves part of it, and another delete removes the rest.
+			cb(
+				false,
+				"git timed out; part of " .. worktree_path .. " may remain — run delete again to finish",
+				is_dirty,
+				cx
+			)
+			return
+		end
 		cb(false, error_message(res, "git worktree remove failed"), is_dirty, cx)
-	end)
+	end, WORKTREE_TIMEOUT_MS)
 end
 
 --- Deletes a local git branch.
