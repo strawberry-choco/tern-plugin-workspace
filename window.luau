@@ -66,6 +66,9 @@ local SIDEBAR_SETTLE_MS = 500
 -- Canvas panes this window feeds. Canvases persist reloads and restarts while
 -- window state does not, so `discover_sidebar` refills this on every cycle.
 local sidebar_panes: { [number]: boolean } = {}
+-- Which fed canvases are parked in their session's deck. A parked canvas has
+-- no tab, so the follow check would otherwise open a second sidebar.
+local sidebar_parked: { [number]: boolean } = {}
 -- True while the sidebar should open in whatever tab the window shows.
 local sidebar_follow = false
 -- The share of its split the sidebar last had, so a re-open keeps the width.
@@ -594,6 +597,7 @@ function refresh_sidebar(cx: WindowCx): ()
 			-- not something the user can act on; drop it and keep feeding the rest.
 			sidebar_panes[pane] = nil
 			sidebar_opened_at[pane] = nil
+			sidebar_parked[pane] = nil
 			tern.log.warn("workspace: sidebar update failed", pane, tostring(err))
 		end
 	end
@@ -632,6 +636,7 @@ local function open_sidebar(cx: WindowCx, announce: boolean): ()
 	end
 	sidebar_panes[pane] = true
 	sidebar_opened_at[pane] = tern.now()
+	sidebar_parked[pane] = false
 	sidebar_follow = true
 	-- The view `open` drew came from whatever the collect knew then, and the
 	-- first refresh inside the settle window is skipped; one refresh after it
@@ -656,7 +661,27 @@ local function close_sidebar(cx: WindowCx): ()
 	end
 	sidebar_panes = {}
 	sidebar_opened_at = {}
+	sidebar_parked = {}
 	sidebar_follow = false
+end
+
+--- Deals a parked canvas back into the current tab, so the toggle shows the
+--- sidebar the user set aside instead of closing it. False when none moved.
+local function show_parked_sidebar(cx: WindowCx): boolean
+	for pane in pairs(sidebar_panes) do
+		if sidebar_parked[pane] then
+			local ok, moved = pcall(function()
+				return cx.layout:unpark(pane, { focus = false })
+			end)
+			if ok and moved then
+				sidebar_parked[pane] = nil
+				sidebar_follow = true
+				refresh_sidebar(cx)
+				return true
+			end
+		end
+	end
+	return false
 end
 
 --- Whether one of this window's canvases sits in `tab_id`.
@@ -672,12 +697,38 @@ local function sidebar_in_tab(cx: WindowCx, tab_id: number): boolean
 	return false
 end
 
+--- Whether any canvas this window feeds is parked: the sidebar is set aside
+--- in its session's deck, so following must not open another one. Parking is
+--- the user's "off": a visible canvas in another tab does not revive it.
+local function sidebar_any_parked(): boolean
+	for pane in pairs(sidebar_panes) do
+		if sidebar_parked[pane] then
+			return true
+		end
+	end
+	return false
+end
+
+--- Whether a fed canvas is in a tab rather than parked.
+local function sidebar_any_visible(): boolean
+	for pane in pairs(sidebar_panes) do
+		if not sidebar_parked[pane] then
+			return true
+		end
+	end
+	return false
+end
+
 --- Keeps a sidebar in whatever tab the window shows: when none of the fed
 --- canvases lives in the focused pane's tab, one opens there, so the sidebar
 --- follows tab switches instead of hiding with the tab it opened in. A parked
---- pane names no tab, so focus there is left alone.
+--- canvas names no tab; while one is parked the whole window stops following,
+--- because parking is how the user turns the sidebar off.
 local function follow_sidebar(cx: WindowCx): ()
 	if not sidebar_follow then
+		return
+	end
+	if sidebar_any_parked() then
 		return
 	end
 	local ok_f, focused = pcall(function()
@@ -738,6 +789,20 @@ function discover_sidebar(cx: WindowCx): ()
 	end
 	if found then
 		sidebar_follow = true
+	end
+	-- A parked canvas is still listed, but its park state is the window's: only
+	-- its pane read knows it, and the tab check would take it for closed.
+	if found then
+		local ok_p, panes = pcall(function()
+			return cx.session:panes()
+		end)
+		if ok_p and type(panes) == "table" then
+			for _, pane in panes do
+				if sidebar_panes[pane.pane] ~= nil then
+					sidebar_parked[pane.pane] = pane.parked == true
+				end
+			end
+		end
 	end
 end
 
@@ -810,9 +875,9 @@ tern.command({
 	run = function(cx)
 		sync_current_session(cx)
 		discover_sidebar(cx)
-		if next(sidebar_panes) ~= nil then
+		if sidebar_any_visible() then
 			close_sidebar(cx)
-		else
+		elseif not show_parked_sidebar(cx) then
 			open_sidebar(cx, true)
 		end
 	end,
@@ -1080,6 +1145,7 @@ tern.on("pane_closed", function(ev: PaneEvent, cx: WindowCx)
 	if sidebar_panes[ev.pane] ~= nil then
 		sidebar_panes[ev.pane] = nil
 		sidebar_opened_at[ev.pane] = nil
+		sidebar_parked[ev.pane] = nil
 		-- The last canvas going means the sidebar is closed, not that it should
 		-- re-open in the next session the window shows.
 		if next(sidebar_panes) == nil then

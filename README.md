@@ -291,7 +291,9 @@ opening a window and reading the log rather than by `tern plugin list`.
   is reported, with the scope that named it, instead of falling back.
 - The sidebar is a pane in a tab, not window chrome: it follows the window by
   opening one in each tab it shows, and takes clicks only (a Tern canvas has
-  no keyboard input).
+  no keyboard input). Parking a sidebar stops following in the whole window
+  until it is dealt back or closed; `Toggle sessions sidebar` deals a parked
+  one back when none is visible, instead of opening a second canvas.
 - Two windows on one Tern each feed the sidebar canvas they show, so the
   current-session marker can briefly name the other window's session; the rows
   and statuses themselves agree.
