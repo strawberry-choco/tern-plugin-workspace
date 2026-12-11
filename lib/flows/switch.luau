@@ -56,7 +56,7 @@ function switch.start(cx: WindowCx): ()
 	for _, rec in all do
 		table.insert(items, {
 			id = rec.id,
-			label = rec.branch,
+			label = if rec.branch ~= "" then rec.branch else rec.name,
 			detail = rec.path,
 			group = rec.repo_name,
 			icon = "tree",

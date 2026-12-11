@@ -7,20 +7,21 @@
 -- the tree to `cx.canvas`.
 --
 -- Shape: one group per repository, drawn as a `card` whose whole head is a
--- small action row, the sessions as one `list` of rows, and one right-aligned
--- status dot per row: green for a turn that finished while the user was in
+-- small action row, the sessions as one `list` of rows, then one row per
+-- worktree of the repository no session covers, and one right-aligned status
+-- dot per session row: green for a turn that finished while the user was in
 -- another session, red when it failed, amber while an agent waits for input,
 -- blue while one works — omp-status's colors, set by workspace.css over the
--- root's class. A repository with only one session draws no group head: just
--- its session row with the same drag handle and status dot. The head folds its
--- list on a click; a 6-dot handle left of the title (and left of a lone
--- session's row) moves the group on an up or down swipe, and it is the only
--- dragged area — Tern lifts the node that carries the swipe. Both arrive in
--- window.luau as canvas actions named by the head's or handle's key, because a
--- canvas fold is local and a canvas drag reports only the new index. The group
--- keys and repository roots come back as the second return value so the window
--- can persist the fold and the order. Rows are keyed `sess-<id>`, which is how
--- a canvas click names the row the user chose.
+-- root's class. A repository with only one row draws no group head: just that
+-- row with the same drag handle and status dot. The head folds its list on a
+-- click; a 6-dot handle left of the title (and left of a lone session's row)
+-- moves the group on an up or down swipe, and it is the only dragged area —
+-- Tern lifts the node that carries the swipe. Both arrive in window.luau as
+-- canvas actions named by the head's or handle's key, because a canvas fold
+-- is local and a canvas drag reports only the new index. The group keys and
+-- repository roots come back as the second return value so the window can
+-- persist the fold and the order. Session rows are keyed `sess-<id>`;
+-- worktree rows are keyed `wt-<id>` and open a session on a click.
 
 local config = require("./config")
 
@@ -50,12 +51,23 @@ export type SessionInput = {
 	workspace: boolean,
 }
 
+--- One worktree of a repository that no session in this window covers, as the
+--- sidebar draws it: git already has the directory, so a click opens a session
+--- in it instead of making one.
+export type WorktreeInput = {
+	--- The worktree's directory, in git's spelling.
+	path: string,
+	--- Its branch, nil when HEAD is detached.
+	branch: string?,
+}
+
 type Group = {
 	key: string,
 	label: string,
 	root: string,
 	untracked: boolean,
 	sessions: { SessionInput },
+	worktrees: { WorktreeInput },
 }
 
 --- What a build should remember from before: the user's group order (repository
@@ -74,6 +86,12 @@ export type GroupInfo = {
 
 --- Label of the group for sessions without a resolved repository; drawn last.
 sidebar.UNKNOWN_LABEL = "No repository"
+
+--- The canvas key of a worktree row, from its path. window.luau reads the
+--- `wt-` prefix back to find the worktree a click names.
+function sidebar.worktree_key(path: string): string
+	return "wt-" .. tern.sha256(path):sub(1, 16)
+end
 
 -- Drawn agent states, most demanding first. Idle and exited agents are not
 -- news, so neither draws: a session whose agents are all idle or exited shows
@@ -122,28 +140,56 @@ local function session_row(session: SessionInput): Item
 	}
 end
 
---- A group's sessions as one list. `ui.list` takes plain `Item` records, so the
---- click action and the row key — the parts a canvas click needs — are set on
---- the built children's `p`, the route the item element documents for the props
---- `Item` does not carry.
-local function session_list(group: { SessionInput }): Node
+--- One worktree row: its branch (or directory name), muted so the session rows
+--- stay the list's subject; the path is its tooltip.
+local function worktree_row(worktree: WorktreeInput): Item
+	local label = worktree.branch or ""
+	if label == "" then
+		label = config.basename(worktree.path)
+	end
+	return {
+		label = { ui.span(label) },
+		detail = { ui.span("worktree", "muted") },
+		icon = "branch",
+	}
+end
+
+--- A group's sessions, then the worktrees no session covers, as one list.
+--- `ui.list` takes plain `Item` records, so the click action, the row key —
+--- the parts a canvas click needs — and a worktree's path tooltip are set on
+--- the built children's `p`, the route the item element documents for the
+--- props `Item` does not carry.
+local function group_rows(group: Group): Node
 	local items: { Item } = {}
+	local keys: { { key: string, act: string, title: string? } } = {}
 	local current_key: string? = nil
-	for _, session in group do
+	for _, session in group.sessions do
 		table.insert(items, session_row(session))
+		table.insert(keys, { key = "sess-" .. tostring(session.id), act = "switch" })
 		if session.current then
 			current_key = "sess-" .. tostring(session.id)
 		end
+	end
+	for _, worktree in group.worktrees do
+		table.insert(items, worktree_row(worktree))
+		table.insert(keys, {
+			key = sidebar.worktree_key(worktree.path),
+			act = "open-worktree",
+			title = worktree.path,
+		})
 	end
 	local list = ui.list(items)
 	local children = list.c
 	if children ~= nil then
 		for index, child in children do
-			local session = group[index]
-			if session ~= nil then
+			local row = keys[index]
+			if row ~= nil then
 				local props: { [string]: any } = if child.p ~= nil then child.p else {}
-				props.key = "sess-" .. tostring(session.id)
-				props.actions = { click = "switch" }
+				props.key = row.key
+				props.actions = { click = row.act }
+				if row.title ~= nil then
+					props.title = row.title
+				end
 				child.p = props
 			end
 		end
@@ -180,12 +226,12 @@ local function drag_handle(key: string, can_up: boolean, can_down: boolean): Nod
 end
 
 --- One group: a card with no built-in head whose body is the group's own head
---- row and, while open, its sessions. The head is the handle, the title and the
---- fold chevron; a click on it folds the group, and a swipe on the handle moves
---- it when there is somewhere to go, so the handle follows the pointer as the
---- drag preview. The head's key names the group a fold applies to and the
---- handle's key names it a move; the `No repository` group folds but never
---- moves, since it is always drawn last.
+--- row and, while open, its session and worktree rows. The head is the handle,
+--- the title and the fold chevron; a click on it folds the group, and a swipe
+--- on the handle moves it when there is somewhere to go, so the handle follows
+--- the pointer as the drag preview. The head's key names the group a fold
+--- applies to and the handle's key names it a move; the `No repository` group
+--- folds but never moves, since it is always drawn last.
 local function group_card(
 	group: Group,
 	open: boolean,
@@ -210,7 +256,7 @@ local function group_card(
 	})
 	local children: { Node } = { head }
 	if open then
-		table.insert(children, ui.el("div", { class = "ws-group-list" }, { session_list(group.sessions) }))
+		table.insert(children, ui.el("div", { class = "ws-group-list" }, { group_rows(group) }))
 	end
 	-- `ui.card` always writes a head (even an empty one) and its row would keep
 	-- its height above the group row; a bare card node draws headerless, so its
@@ -218,12 +264,12 @@ local function group_card(
 	return ui.node("card", { key = "card-" .. group.key }, children)
 end
 
---- A repository with a single session needs no group head: its session row is
---- the group, with the same 6-dot handle before it for moving the repository.
+--- A repository with a single row needs no group head: that row is the group,
+--- with the same 6-dot handle before it for moving the repository.
 local function single_row(group: Group, can_up: boolean, can_down: boolean): Node
 	return ui.el("div", { class = "ws-single", key = "row-" .. group.key }, {
 		drag_handle(group.key, can_up, can_down),
-		session_list(group.sessions),
+		group_rows(group),
 	})
 end
 
@@ -241,13 +287,20 @@ end
 
 --- The sidebar view: one group per repository, in the user's stored order with
 --- groups it does not name yet after them by name, and sessions without a
---- repository last. A window without sessions shows a muted line instead. The
---- second return value carries each drawn group's key and root, in draw order.
+--- repository last. A window without sessions or listed worktrees shows a muted
+--- line instead. The second return value carries each drawn group's key and
+--- root, in draw order.
 function sidebar.build(
 	sessions: { SessionInput },
+	worktrees: { [string]: { WorktreeInput } }?,
 	state: SidebarState?
 ): (Node, { GroupInfo })
-	if #sessions == 0 then
+	local worktree_groups: { [string]: { WorktreeInput } } = if worktrees ~= nil then worktrees else {}
+	local worktree_count = 0
+	for _, rows in worktree_groups do
+		worktree_count += #rows
+	end
+	if #sessions == 0 and worktree_count == 0 then
 		return view_root({ ui.text({ ui.span("No sessions yet", "muted") }) }), {}
 	end
 
@@ -258,36 +311,56 @@ function sidebar.build(
 	local used: { [string]: boolean } = { ["repo-unknown"] = true }
 	local groups: { Group } = {}
 	local by_root: { [string]: Group } = {}
+	local function ensure_group(root: string): Group
+		local existing = by_root[root]
+		if existing ~= nil then
+			return existing
+		end
+		local label = if root ~= "" then config.basename(root) else sidebar.UNKNOWN_LABEL
+		if label == "" then
+			label = root
+		end
+		local key = "repo-unknown"
+		if root ~= "" then
+			local base = "repo-" .. sanitize(root)
+			key = base
+			local n = 2
+			while used[key] do
+				key = base .. "-" .. tostring(n)
+				n += 1
+			end
+			used[key] = true
+		end
+		local group: Group = {
+			key = key,
+			label = label,
+			root = root,
+			untracked = root == "",
+			sessions = {},
+			worktrees = {},
+		}
+		by_root[root] = group
+		table.insert(groups, group)
+		return group
+	end
 	for _, session in sessions do
 		local root = if session.repo_root ~= nil and session.repo_root ~= "" then session.repo_root else ""
-		local group = by_root[root]
-		if group == nil then
-			local label = if root ~= "" then config.basename(root) else sidebar.UNKNOWN_LABEL
-			if label == "" then
-				label = root
-			end
-			local key = "repo-unknown"
-			if root ~= "" then
-				local base = "repo-" .. sanitize(root)
-				key = base
-				local n = 2
-				while used[key] do
-					key = base .. "-" .. tostring(n)
-					n += 1
-				end
-				used[key] = true
-			end
-			group = {
-				key = key,
-				label = label,
-				root = root,
-				untracked = root == "",
-				sessions = {},
-			}
-			by_root[root] = group
-			table.insert(groups, group)
+		table.insert(ensure_group(root).sessions, session)
+	end
+	-- Sessions first, so the keys of roots whose names sanitize alike keep
+	-- their order; worktree roots come after, sorted for a stable build.
+	local worktree_roots: { string } = {}
+	for root, rows in worktree_groups do
+		if #rows > 0 then
+			table.insert(worktree_roots, root)
 		end
-		table.insert(group.sessions, session)
+	end
+	table.sort(worktree_roots)
+	for _, root in worktree_roots do
+		local group = ensure_group(root)
+		for _, worktree in worktree_groups[root] do
+			table.insert(group.worktrees, worktree)
+		end
 	end
 
 	-- Drawn order: the stored roots first, in their stored order; roots the user
@@ -331,7 +404,8 @@ function sidebar.build(
 			can_up = known_seen > 1
 			can_down = known_seen < known_count
 		end
-		local node = if #group.sessions == 1
+		local row_count = #group.sessions + #group.worktrees
+		local node = if row_count == 1
 			then single_row(group, can_up, can_down)
 			else group_card(group, folds[group.root] ~= true, can_up, can_down)
 		table.insert(children, node)

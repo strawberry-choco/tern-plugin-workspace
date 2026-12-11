@@ -8,7 +8,7 @@ The plugin has no host half. It runs in each Tern window, shells out to `git`
 with `tern.process.run`, and keeps its data in Tern's own key/value store for the
 plugin. Everything it shows is Tern UI: palette commands, status segments,
 the widget bar, a button in the Files pane, and a canvas sidebar with every
-session grouped by repository.
+session and worktree grouped by repository.
 
 Requirements: Tern on macOS, Linux or Windows, and `git` on `PATH`.
 
@@ -83,6 +83,16 @@ one works — idle and exited draw nothing. Visiting the session, or its agent's
 next turn starting, retires the mark, which survives reloads in the plugin's
 key-value store. The session the window shows is the bold one with the tree
 icon. Click a row to switch to that session.
+
+Each repository group also lists the worktrees of that repository that no
+session covers yet, from `git worktree list`: the muted `worktree` rows after
+the sessions, labelled with the branch (or the directory name when HEAD is
+detached), with the path as their tooltip. Click one to open a session in that
+existing directory; the plugin records the worktree if it never made it, and it
+never runs `git worktree add`. The list is fetched once per repository and
+refreshed every ten seconds, so a worktree made, removed or checked out by hand
+joins or leaves the group without a reload. A row disappears as soon as one of
+the repository's sessions runs inside that directory.
 
 The sidebar follows the window: switching to a tab without one opens it there
 at the width it last had (drag the divider and re-open to change it), and
@@ -250,11 +260,11 @@ leaves the worktree and the session gone and reports the reason in the toast.
 | Path | Contents |
 | --- | --- |
 | `plugin.toml` | Manifest: id `workspace`, window entry, one style sheet |
-| `window.luau` | Commands, chrome registration, the create/delete/switch/configure flows, the sessions sidebar canvas |
-| `lib/sidebar.luau` | The sessions sidebar's view: sessions, repositories and status dots as one `tern.ui` tree |
+| `window.luau` | Commands, chrome registration, the flows, and the sessions sidebar canvas |
+| `lib/sidebar.luau` | The sessions sidebar's view: sessions, worktree rows, repositories and status dots as one `tern.ui` tree |
 | `lib/config.luau` | Settings, path and branch validation, worktree path resolution |
 | `lib/store.luau` | Workspace records, with an in-memory copy for the chrome formatters |
-| `lib/git.luau` | `git` calls: repo root, base branch, worktree add/remove/prune, branch delete |
+| `lib/git.luau` | `git` calls: repo root, base branch, worktree list/add/remove/prune, branch delete |
 | `workspace.css` | Styles the status segments, the Files pane button and the sidebar's status dots |
 
 ## Development

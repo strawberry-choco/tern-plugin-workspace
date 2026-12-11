@@ -50,6 +50,10 @@ local function finish_delete(cx: WindowCx, rec: WorkspaceRecord, delete_branch: 
 		finalize(cx, rec, false, nil)
 		return
 	end
+	if rec.branch == "" then
+		finalize(cx, rec, false, "No branch to delete (detached worktree)")
+		return
+	end
 	git.delete_branch(rec.repo_root, rec.branch, force, function(ok_branch, branch_err, cx2)
 		if cx2 == nil then
 			return
@@ -107,6 +111,33 @@ local function execute_delete(cx: WindowCx, rec: WorkspaceRecord, delete_branch:
 	end)
 end
 
+--- The delete picker's choices; a detached worktree has no branch to delete.
+local function delete_items(rec: WorkspaceRecord): { PickItem }
+	local items: { PickItem } = {
+		{
+			id = "cancel",
+			label = "Cancel",
+			detail = "Keep worktree and session",
+			icon = "x",
+		},
+		{
+			id = "delete_keep_branch",
+			label = "Delete worktree & session (keep branch)",
+			detail = "Removes worktree and closes session '" .. rec.session_name .. "'",
+			icon = "trash",
+		},
+	}
+	if rec.branch ~= "" then
+		table.insert(items, {
+			id = "delete_with_branch",
+			label = "Delete worktree, session & branch",
+			detail = "Removes worktree, closes session, and deletes branch '" .. rec.branch .. "'",
+			icon = "trash",
+		})
+	end
+	return items
+end
+
 local function confirm_delete_workspace(cx: WindowCx, rec: WorkspaceRecord): ()
 	ui.pick(
 		cx,
@@ -114,31 +145,12 @@ local function confirm_delete_workspace(cx: WindowCx, rec: WorkspaceRecord): ()
 			placeholder = "Delete worktree '" .. rec.name .. "'? (" .. rec.path .. ")",
 			icon = "trash",
 			action = "confirm",
-			items = {
-				{
-					id = "cancel",
-					label = "Cancel",
-					detail = "Keep worktree and session",
-					icon = "x",
-				},
-				{
-					id = "delete_keep_branch",
-					label = "Delete worktree & session (keep branch)",
-					detail = "Removes worktree and closes session '" .. rec.session_name .. "'",
-					icon = "trash",
-				},
-				{
-					id = "delete_with_branch",
-					label = "Delete worktree, session & branch",
-					detail = "Removes worktree, closes session, and deletes branch '" .. rec.branch .. "'",
-					icon = "trash",
-				},
-			},
+			items = delete_items(rec),
 		},
 		function(choice, cx1)
 			if choice.id == "delete_keep_branch" then
 				execute_delete(cx1, rec, false, false)
-			elseif choice.id == "delete_with_branch" then
+			elseif choice.id == "delete_with_branch" and rec.branch ~= "" then
 				execute_delete(cx1, rec, true, false)
 			end
 		end

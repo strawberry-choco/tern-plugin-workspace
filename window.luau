@@ -10,6 +10,7 @@ local session_ops = require("./lib/session_ops")
 local create_flow = require("./lib/flows/create")
 local delete_flow = require("./lib/flows/delete")
 local switch_flow = require("./lib/flows/switch")
+local attach_flow = require("./lib/flows/attach")
 local configure_flow = require("./lib/flows/configure")
 
 type WorkspaceRecord = store.WorkspaceRecord
@@ -39,17 +40,23 @@ end
 
 
 -- Sessions sidebar: a `tern.canvas` pane this window owns and feeds from window
--- Lua. It groups every session by repository, shows a status dot per session —
--- an unseen turn finish (green, red when it failed) over waiting for input
--- (amber) and working (blue) — and switches sessions on a click. The canvas
--- lives in a tab, so `follow_sidebar` opens one in whatever tab the window
--- shows; `lib/sidebar` builds the view itself, pure, and workspace.css sets
--- the dot colors over the view root's class.
+-- Lua. It groups every session by repository, adds a row for each worktree of
+-- that repository no session covers (a click opens its session, no worktree is
+-- made), shows a status dot per session — an unseen turn finish (green, red
+-- when it failed) over waiting for input (amber) and working (blue) — and
+-- switches sessions on a click. The canvas lives in a tab, so `follow_sidebar`
+-- opens one in whatever tab the window shows; `lib/sidebar` builds the view
+-- itself, pure, and workspace.css sets the dot colors over the view root's
+-- class.
 
 local SIDEBAR_TITLE = "Sessions"
 local SIDEBAR_ABOUT =
-	"Sessions grouped by repository, one status dot per session for its agent tabs. Click a session to switch to it."
+	"Sessions and worktrees grouped by repository, one status dot per session for its agent tabs. Click a session to switch to it, or a worktree to open its session."
 local SIDEBAR_DEFAULT_RATIO = 0.22
+--- Worktrees can be made, removed or checked out by hand outside the plugin,
+--- so a repository's list is refetched when it is this old; the cached rows
+--- keep drawing meanwhile.
+local SIDEBAR_WORKTREE_TTL_MS = 10000
 local SIDEBAR_REFRESH_MS = 60
 --- A pane fresh from `cx.canvas:open` is not yet addressable by `cx.canvas:set`
 --- (it answers "pane is not a canvas" until the pane registers). The first
@@ -66,6 +73,13 @@ local sidebar_ratio: number? = nil
 -- cwd -> repository root once git answered; false is a settled "no repository".
 local sidebar_repo: { [string]: (string | false)? } = {}
 local sidebar_repo_pending: { [string]: boolean } = {}
+-- repository root -> its worktrees, fetched for the sidebar's "not a session
+-- yet" rows. false is a settled failure, retried after the TTL.
+local sidebar_worktrees: { [string]: ({ git.Worktree } | false)? } = {}
+local sidebar_worktrees_at: { [string]: number } = {}
+local sidebar_worktrees_pending: { [string]: boolean } = {}
+-- Row key (`wt-<id>`) -> the directory a click on that row opens.
+local sidebar_worktree_rows: { [string]: { repo_root: string, path: string, branch: string? } } = {}
 -- When each pane's canvas opened, to skip the first `set` on a fresh pane.
 local sidebar_opened_at: { [number]: number } = {}
 local sidebar_refresh_due = false
@@ -105,6 +119,50 @@ local function resolve_sidebar_repo(cwd: string): string?
 		end
 	end)
 	return nil
+end
+
+--- Worktrees of one repository from a cache that refetches once it is older
+--- than `SIDEBAR_WORKTREE_TTL_MS`; the cached list keeps drawing meanwhile, and
+--- the answer re-renders the sidebar. nil while nothing is known yet.
+local function cached_worktrees(repo_root: string): { git.Worktree }?
+	local cached = sidebar_worktrees[repo_root]
+	local fresh = cached ~= nil
+		and tern.now() - (sidebar_worktrees_at[repo_root] or 0) < SIDEBAR_WORKTREE_TTL_MS
+	if not fresh and not sidebar_worktrees_pending[repo_root] then
+		sidebar_worktrees_pending[repo_root] = true
+		git.list_worktrees(repo_root, function(worktrees, worktree_err, cx1)
+			sidebar_worktrees_pending[repo_root] = nil
+			sidebar_worktrees_at[repo_root] = tern.now()
+			if worktrees == nil then
+				-- A failed refetch keeps the last good list; the first failure
+				-- settles to "none" so the next frame does not retry.
+				if sidebar_worktrees[repo_root] == nil then
+					sidebar_worktrees[repo_root] = false
+				end
+				tern.log.warn("workspace: worktree list failed", repo_root, tostring(worktree_err))
+				return
+			end
+			sidebar_worktrees[repo_root] = worktrees
+			if cx1 ~= nil then
+				refresh_sidebar(cx1)
+			end
+		end)
+	end
+	if cached == nil or cached == false then
+		return nil
+	end
+	return cached
+end
+
+--- Whether one of `cwds` lives in `worktree_path`: that worktree already has a
+--- session, so the sidebar draws the session row and no worktree row.
+local function worktree_covered(worktree_path: string, cwds: { string }): boolean
+	for _, cwd in cwds do
+		if config.is_path_inside(cwd, worktree_path) then
+			return true
+		end
+	end
+	return false
 end
 
 -- Agent turns that ended while the user was in another session, one kv key per
@@ -167,12 +225,16 @@ local function sweep_unseen(cx: WindowCx): ()
 	end
 end
 
---- Every session as the sidebar draws it: its repository root, the states of
---- its agent tabs, and how their turns ended unseen — the sidebar's status
---- dot. A parked pane has no tab, so a parked agent joins no session until it
---- is dealt back into one. A cwd that does not exist locally (a remote
--- session's path) is never handed to git.
-local function collect_sidebar(cx: WindowCx): { sidebar.SessionInput }
+--- Every session as the sidebar draws it — its repository root, the states of
+--- its agent tabs, and how their turns ended unseen (the status dot) — and,
+--- per repository, the worktrees no session covers. A parked pane has no tab,
+--- so a parked agent joins no session until it is dealt back into one. A cwd
+--- that does not exist locally (a remote session's path) is never handed to git
+--- and covers no worktree.
+local function collect_sidebar(cx: WindowCx): (
+	{ sidebar.SessionInput },
+	{ [string]: { sidebar.WorktreeInput } }
+)
 	local ok_s, raw_sessions = pcall(function()
 		return cx.session:sessions()
 	end)
@@ -241,6 +303,7 @@ local function collect_sidebar(cx: WindowCx): { sidebar.SessionInput }
 		end
 	end
 
+	local session_cwds: { [string]: { string } } = {}
 	local out: { sidebar.SessionInput } = {}
 	for _, session in sessions do
 		local rep: string? = nil
@@ -258,6 +321,14 @@ local function collect_sidebar(cx: WindowCx): { sidebar.SessionInput }
 		if rep ~= nil and tern.fs.exists(rep) then
 			repo_root = resolve_sidebar_repo(rep)
 		end
+		if repo_root ~= nil and rep ~= nil then
+			local cwds = session_cwds[repo_root]
+			if cwds == nil then
+				cwds = {}
+				session_cwds[repo_root] = cwds
+			end
+			table.insert(cwds, rep)
+		end
 		table.insert(out, {
 			id = session.id,
 			name = session.name,
@@ -269,7 +340,41 @@ local function collect_sidebar(cx: WindowCx): { sidebar.SessionInput }
 			workspace = store.find_by_session(session.id, session.name) ~= nil,
 		})
 	end
-	return out
+
+	-- Worktrees git has that no session of the group covers: a click opens
+	-- their session instead of making a worktree. The row map carries the
+	-- directory back to the click handler; a reloaded canvas can outrun the
+	-- first list, so that handler also falls back to the record a key names.
+	local worktree_groups: { [string]: { sidebar.WorktreeInput } } = {}
+	sidebar_worktree_rows = {}
+	for root, cwds in session_cwds do
+		local worktrees = cached_worktrees(root)
+		if worktrees ~= nil then
+			local rows: { sidebar.WorktreeInput } = {}
+			for _, worktree in worktrees do
+				if not worktree.bare
+					and not worktree.prunable
+					and tern.fs.exists(worktree.path)
+					and not worktree_covered(worktree.path, cwds)
+				then
+					local row: sidebar.WorktreeInput = {
+						path = worktree.path,
+						branch = worktree.branch,
+					}
+					table.insert(rows, row)
+					sidebar_worktree_rows[sidebar.worktree_key(worktree.path)] = {
+						repo_root = root,
+						path = worktree.path,
+						branch = worktree.branch,
+					}
+				end
+			end
+			if #rows > 0 then
+				worktree_groups[root] = rows
+			end
+		end
+	end
+	return out, worktree_groups
 end
 
 -- Group order and folds live in the plugin's key/value store, so the order is
@@ -318,23 +423,36 @@ local function write_group_order(order: { string }): ()
 end
 
 --- The view state for one build: the stored order, and whether each group the
---- sessions need is folded.
-local function sidebar_state(sessions: { sidebar.SessionInput }): sidebar.SidebarState
+--- rows need is folded.
+local function sidebar_state(
+	sessions: { sidebar.SessionInput },
+	worktrees: { [string]: { sidebar.WorktreeInput } }
+): sidebar.SidebarState
 	local folds: { [string]: boolean } = {}
 	local seen: { [string]: boolean } = {}
-	for _, session in sessions do
-		local root = if session.repo_root ~= nil then session.repo_root else ""
+	local function mark(root: string): ()
 		if not seen[root] then
 			seen[root] = true
 			folds[root] = group_folded(root)
+		end
+	end
+	for _, session in sessions do
+		mark(if session.repo_root ~= nil then session.repo_root else "")
+	end
+	for root, rows in worktrees do
+		if #rows > 0 then
+			mark(root)
 		end
 	end
 	return { order = stored_group_order(), folds = folds }
 end
 
 --- Builds the view and keeps the group list a fold or reorder action needs.
-local function build_sidebar_view(sessions: { sidebar.SessionInput }): Node
-	local view, groups = sidebar.build(sessions, sidebar_state(sessions))
+local function build_sidebar_view(
+	sessions: { sidebar.SessionInput },
+	worktrees: { [string]: { sidebar.WorktreeInput } }
+): Node
+	local view, groups = sidebar.build(sessions, worktrees, sidebar_state(sessions, worktrees))
 	sidebar_groups = groups
 	return view
 end
@@ -461,7 +579,8 @@ end
 
 --- Rebuilds the sidebar view and feeds it to every canvas this window owns.
 function refresh_sidebar(cx: WindowCx): ()
-	local view = build_sidebar_view(collect_sidebar(cx))
+	local sessions, worktrees = collect_sidebar(cx)
+	local view = build_sidebar_view(sessions, worktrees)
 	local now = tern.now()
 	for pane in pairs(sidebar_panes) do
 		if now - (sidebar_opened_at[pane] or 0) < SIDEBAR_SETTLE_MS then
@@ -485,7 +604,8 @@ end
 --- had or a default, and adopts the new canvas pane. `announce` toasts a
 --- failure; the follow-in only logs it and stops following.
 local function open_sidebar(cx: WindowCx, announce: boolean): ()
-	local view = build_sidebar_view(collect_sidebar(cx))
+	local sessions, worktrees = collect_sidebar(cx)
+	local view = build_sidebar_view(sessions, worktrees)
 	local ratio = sidebar_ratio
 	if ratio == nil or ratio <= 0 or ratio >= 1 then
 		ratio = SIDEBAR_DEFAULT_RATIO
@@ -829,10 +949,11 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx)
 end)
 
 -- Sidebar actions: a group head's key names the group a fold applies to, the
--- 6-dot handle's key the group a swipe moves, and a row's key names the
--- session to switch to. The event carries its canvas's owner, so an action is
--- handled even before a refresh cycle has re-adopted the canvases after a
--- reload or restart.
+-- 6-dot handle's key the group a swipe moves, a session row's key names the
+-- session to switch to, and a worktree row's key names a worktree to open a
+-- session in. The event carries its canvas's owner, so an action is handled
+-- even before a refresh cycle has re-adopted the canvases after a reload or
+-- restart.
 tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean
 	if ev.owner ~= tern.plugin.id then
 		return false
@@ -850,6 +971,35 @@ tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean
 			toggle_group(root, cx)
 		else
 			move_group(root, if ev.act == "order-up" then -1 else 1, cx)
+		end
+		return true
+	end
+	if ev.act == "open-worktree" then
+		if not sidebar_panes[ev.pane] then
+			sidebar_panes[ev.pane] = true
+			sidebar_follow = true
+		end
+		local id = string.match(ev.node, "wt%-(%w+)")
+		local key = if id ~= nil then "wt-" .. id else nil
+		local row = if key ~= nil then sidebar_worktree_rows[key] else nil
+		if row == nil and id ~= nil then
+			-- A canvas that outlived a reload can be clicked before its first
+			-- worktree list lands; a worktree this plugin recorded still answers.
+			local rec = store.get(id)
+			if rec ~= nil then
+				row = { repo_root = rec.repo_root, path = rec.path, branch = rec.branch }
+			end
+		end
+		if row == nil then
+			tern.log.warn("workspace: sidebar click matched no worktree", ev.node)
+			return true
+		end
+		attach_flow.open(cx, row.repo_root, row.path, row.branch)
+		sync_current_session(cx)
+		discover_sidebar(cx)
+		follow_sidebar(cx)
+		if next(sidebar_panes) ~= nil then
+			refresh_sidebar(cx)
 		end
 		return true
 	end

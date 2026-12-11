@@ -201,6 +201,46 @@ export type Branch = {
 	subject: string?,
 }
 
+--- One worktree `git worktree list` reports: the main checkout first, then each linked one.
+--- `branch` is nil for a detached HEAD, and `prunable` marks a path git still lists though its
+--- directory is gone until `git worktree prune` runs.
+export type Worktree = {
+	path: string,
+	branch: string?,
+	bare: boolean,
+	prunable: boolean,
+}
+
+--- Parses `git worktree list --porcelain`, whose stanzas start with `worktree <path>` and carry
+--- one `branch`, `detached`, `bare` or `prunable` line.
+local function parse_worktrees(stdout: string): { Worktree }
+	local out: { Worktree } = {}
+	local current: Worktree? = nil
+	for line in string.gmatch(stdout, "[^\r\n]+") do
+		local raw_path = string.match(line, "^worktree (.+)$")
+		if raw_path ~= nil then
+			local worktree: Worktree = {
+				path = config.trim_path(trim(raw_path)),
+				branch = nil,
+				bare = false,
+				prunable = false,
+			}
+			current = worktree
+			table.insert(out, worktree)
+		elseif current ~= nil then
+			local branch = string.match(line, "^branch refs/heads/(.+)$")
+			if branch ~= nil then
+				current.branch = trim(branch)
+			elseif line == "bare" then
+				current.bare = true
+			elseif string.match(line, "^prunable") ~= nil then
+				current.prunable = true
+			end
+		end
+	end
+	return out
+end
+
 --- Lists the repository's local branches, newest tip first. Branch names cannot contain
 --- whitespace, so a tab-separated for-each-ref line splits cleanly; a subject may contain tabs,
 --- and only the first two are separators.
@@ -216,16 +256,9 @@ function git.list_branches(
 				return
 			end
 			local checked_out: { [string]: string } = {}
-			local current_path: string? = nil
-			for line in string.gmatch(wt_res.stdout, "[^\r\n]+") do
-				local worktree = string.match(line, "^worktree (.+)$")
-				if worktree ~= nil then
-					current_path = trim(worktree)
-				else
-					local branch = string.match(line, "^branch refs/heads/(.+)$")
-					if branch ~= nil and current_path ~= nil then
-						checked_out[branch] = current_path
-					end
+			for _, worktree in parse_worktrees(wt_res.stdout) do
+				if worktree.branch ~= nil then
+					checked_out[worktree.branch] = worktree.path
 				end
 			end
 
@@ -259,6 +292,24 @@ function git.list_branches(
 					cb(branches, nil, cx2)
 				end
 			)
+		end
+	)
+end
+
+--- Every worktree of `repo_root`, the main checkout included. The sidebar lists the ones no
+--- session covers, so a click can open one without creating a worktree.
+function git.list_worktrees(
+	repo_root: string,
+	cb: (worktrees: { Worktree }?, err: string?, cx: WindowCx?) -> ()
+): ()
+	run_git(
+		{ "git", "-C", repo_root, "worktree", "list", "--porcelain" },
+		function(result, cx)
+			if result.status ~= 0 then
+				cb(nil, error_message(result, "git worktree list failed"), cx)
+				return
+			end
+			cb(parse_worktrees(result.stdout), nil, cx)
 		end
 	)
 end
