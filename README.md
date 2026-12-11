@@ -85,8 +85,8 @@ key-value store. The session the window shows is the bold one with the tree
 icon. Click a row to switch to that session.
 
 Each repository group also lists the worktrees of that repository that no
-session covers yet, from `git worktree list`: the muted `worktree` rows after
-the sessions, labelled with the branch (or the directory name when HEAD is
+session covers yet, from `git worktree list`: the worktree rows after the
+sessions, labelled with the branch (or the directory name when HEAD is
 detached), with the path as their tooltip. Click one to open a session in that
 existing directory; the plugin records the worktree if it never made it, and it
 never runs `git worktree add`. The list is fetched once per repository and

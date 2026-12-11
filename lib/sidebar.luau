@@ -140,8 +140,7 @@ local function session_row(session: SessionInput): Item
 	}
 end
 
---- One worktree row: its branch (or directory name), muted so the session rows
---- stay the list's subject; the path is its tooltip.
+--- One worktree row: its branch (or directory name); the path is its tooltip.
 local function worktree_row(worktree: WorktreeInput): Item
 	local label = worktree.branch or ""
 	if label == "" then
@@ -149,7 +148,6 @@ local function worktree_row(worktree: WorktreeInput): Item
 	end
 	return {
 		label = { ui.span(label) },
-		detail = { ui.span("worktree", "muted") },
 		icon = "branch",
 	}
 end
