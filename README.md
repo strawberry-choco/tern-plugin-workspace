@@ -2,7 +2,7 @@
 
 A Tern plugin that makes a git worktree for a new branch and opens it as its own
 Tern session, so each piece of work gets one session and one directory. Deleting
-the workspace closes the session and removes the directory from the same menu.
+the worktree closes the session and removes the directory from the same menu.
 
 The plugin has no host half. It runs in each Tern window, shells out to `git`
 with `tern.process.run`, and keeps its data in Tern's own key/value store for the
@@ -39,16 +39,16 @@ Everything lives in one palette group, `Workspaces`:
 
 | Command | Key | What it does |
 | --- | --- | --- |
-| Create workspace | `ctrl+alt+shift+w` | Asks for a name, makes the worktree, opens the session |
-| Create workspace from branch | | Lists the repository's local branches and opens the chosen one as a workspace |
-| Delete workspace | | Asks which workspace, confirms, then removes it |
-| Switch workspace | | Lists known workspaces and shows the chosen one |
-| Configure workspace settings | | Edits the base branch, the setup commands and the workspace location |
+| Create worktree | `ctrl+alt+shift+w` | Asks for a name, makes the worktree, opens the session |
+| Create worktree from branch | | Lists the repository's local branches and opens the chosen one as a worktree |
+| Delete worktree | | Asks which worktree, confirms, then removes it |
+| Switch worktree | | Lists known worktrees and shows the chosen one |
+| Configure worktree settings | | Edits the base branch, the setup commands and the worktree location |
 | Toggle sessions sidebar | | Opens a session list beside the focused pane, grouped by repository (see below) |
 
 Three more places run the same flows:
 
-- The Files pane header has a `folder-plus` button that creates a workspace from
+- The Files pane header has a `folder-plus` button that creates a worktree from
   the folder the pane shows.
 - Status segments show `Workspace` with a plus icon everywhere, and add the
   workspace's branch name plus a `Delete` segment with a trash icon on a
@@ -95,17 +95,17 @@ without running git. Parked agent tabs belong to no session while parked, and a
 session on a remote host lands in `No repository`, since the plugin resolves
 repositories on the machine it runs on.
 
-## Creating a workspace
+## Creating a worktree
 
 1. The plugin resolves the git repository from the focused pane's directory, and
    finds the main repository root even when that directory is a subdirectory or
    another linked worktree.
-2. It asks for a workspace and branch name, and shows the base branch it will use
+2. It asks for a worktree and branch name, and shows the base branch it will use
    and where that setting came from (`develop · this repo`).
 3. It builds the worktree with `git worktree add`, using the existing branch when
    one has that name and `-b` against the base branch when it does not.
 4. It creates a Tern session named `<repo>/<branch>` in the new directory and
-   records the workspace either way: a session that fails to open still leaves
+   records the worktree either way: a session that fails to open still leaves
    the worktree recorded, so it can be switched to or deleted, with the reason in
    the toast. A name already in use gets a ` (2)` suffix.
 5. It opens a terminal tab in the new session and types the configured setup
@@ -115,17 +115,17 @@ repositories on the machine it runs on.
 
 The branch name is checked against git's ref rules before anything runs, and the
 directory must not already exist. When the computed directory is already a
-recorded workspace, the command switches to it instead of failing.
+recorded worktree, the command switches to it instead of failing.
 
 While `git worktree add` runs, the status segment and the widget show
 `Creating <branch>`, since that call is the flow's only slow step.
 
-`Create workspace from branch` skips the name prompt: it lists the repository's
-local branches, newest first with each branch's tip, and makes the workspace for
+`Create worktree from branch` skips the name prompt: it lists the repository's
+local branches, newest first with each branch's tip, and makes the worktree for
 the chosen one through those same steps — the same location, session name,
 record and setup commands. Git refuses a second worktree for a branch that is
 checked out somewhere, so those branches sit in their own group in the list:
-picking one switches to the recorded workspace for it, or reports where the
+picking one switches to the recorded worktree for it, or reports where the
 branch is checked out. Remote branches are not listed; fetch or check one out
 first.
 
@@ -133,14 +133,14 @@ first.
 
 Settings are read from the plugin's own store, not from Tern's Settings window:
 a plugin manifest takes no settings keys, and `cx.settings:set` rejects keys Tern
-does not know. Edit them with `Configure workspace settings`, which resolves the
+does not know. Edit them with `Configure worktree settings`, which resolves the
 repository the focused pane is in and offers both scopes.
 
 | Setting | Scope | Meaning |
 | --- | --- | --- |
 | Base branch | this repo, then all repos | Branch or ref the new worktree branches from |
-| Workspace location | this repo, then all repos | Directory the worktrees are made under |
-| Setup commands | this repo, then all repos | Shell lines typed into a terminal tab of the new workspace's session |
+| Worktree location | this repo, then all repos | Directory the worktrees are made under |
+| Setup commands | this repo, then all repos | Shell lines typed into a terminal tab of the new worktree's session |
 
 The base branch of one repository wins over the value shared by all of them, so a
 single repository can follow `develop` while everything else uses `main`.
@@ -158,7 +158,7 @@ root, and defaults to `~/workspaces`. The worktree goes to
 
 ### Setup commands
 
-`setup_commands` runs shell commands in a terminal tab of the new workspace's
+`setup_commands` runs shell commands in a terminal tab of the new worktree's
 session, so a command that fails cannot fail the creation the way a git hook
 can: the list is typed into that tab's shell as one line, which the shell
 parses whole before running any of it.
@@ -171,12 +171,12 @@ A single string is one command. Each entry has to be a complete shell line: the
 entries are joined with `; `, so a trailing `#` comment would swallow the ones
 after it, while `&&` inside one entry skips that entry's own remaining steps when
 one fails. A trailing `;` on an entry is dropped, since the join would make `;;`
-otherwise. They run once, when the plugin creates the workspace; switching to a
-workspace whose session was closed does not run them again. They write into the
+otherwise. They run once, when the plugin creates the worktree; switching to a
+worktree whose session was closed does not run them again. They write into the
 worktree, so they leave it dirty, and deleting it then asks for the `--force`
 confirmation.
 
-`Configure workspace settings` edits the list for this repository or for every
+`Configure worktree settings` edits the list for this repository or for every
 repository: it lists the lines, `Add command` appends one, picking a line edits
 it, `Remove a command` drops one, and `Clear these commands` removes the override
 so the next scope applies. A list holds at most 32 lines. For defaults committed
@@ -230,15 +230,15 @@ first 16 hex digits of the SHA-256 of the worktree path. `created_at` orders the
 list from newest to oldest, and it comes from Tern's monotonic clock, so its
 absolute value means nothing. Hand edits take effect at the next read.
 
-## Deleting a workspace
+## Deleting a worktree
 
 Delete asks first, and the first item in the list is Cancel:
 
 | Choice | Effect |
 | --- | --- |
 | Cancel | Nothing is touched |
-| Delete workspace and session, keep branch | Removes the worktree, closes the session, keeps the git branch |
-| Delete workspace, session and branch | The above, then `git branch -D` |
+| Delete worktree and session, keep branch | Removes the worktree, closes the session, keeps the git branch |
+| Delete worktree, session and branch | The above, then `git branch -D` |
 
 A worktree with uncommitted changes makes `git worktree remove` refuse, and the
 plugin then asks once more, naming the directory, before running it with

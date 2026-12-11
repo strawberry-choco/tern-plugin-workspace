@@ -1,7 +1,7 @@
 --!strict
 
--- Configure workspace settings: the base branch and setup commands per
--- repository and for every repository, and the workspace location. A list
+-- Configure worktree settings: the base branch and setup commands per
+-- repository and for every repository, and the worktree location. A list
 -- setting is edited row by row in a picker that reopens after every change.
 
 local config = require("../config")
@@ -178,7 +178,7 @@ local function prompt_base_branch(
 		cx,
 		{
 			value = current,
-			placeholder = "Branch to create " .. scope .. " workspaces from (leave empty to auto-detect)",
+			placeholder = "Branch to create " .. scope .. " worktrees from (leave empty to auto-detect)",
 			icon = "branch",
 			action = "save",
 		},
@@ -219,7 +219,7 @@ end
 
 --- The settings picker: this repository's base branch and setup commands (when the focused
 --- pane is in one), the base branch and setup commands shared by every repository, and the
---- workspace location.
+--- worktree location.
 function configure.start(cx: WindowCx): ()
 	local cwd = session_ops.focused_cwd(cx)
 
@@ -271,15 +271,15 @@ function configure.start(cx: WindowCx): ()
 		})
 		table.insert(items, {
 			id = "location",
-			label = "Workspace location",
+			label = "Worktree location",
 			detail = effective.location .. " · " .. effective.location_source,
 			group = "Every repository",
 			icon = "folder",
 		})
 		table.insert(items, {
 			id = "reset",
-			label = "Reset workspace settings",
-			detail = "Forget every base branch, setup command list and the workspace location",
+			label = "Reset worktree settings",
+			detail = "Forget every base branch, setup command list and the worktree location",
 			group = "Every repository",
 			icon = "revert",
 		})
@@ -288,8 +288,8 @@ function configure.start(cx: WindowCx): ()
 			cx1,
 			{
 				placeholder = if repo_root ~= nil
-					then "Workspace settings · " .. repo_label
-					else "Workspace settings",
+					then "Worktree settings · " .. repo_label
+					else "Worktree settings",
 				icon = "sliders",
 				action = "edit",
 				items = items,
@@ -357,7 +357,7 @@ function configure.start(cx: WindowCx): ()
 						cx2,
 						{
 							value = effective.location,
-							placeholder = "Workspace directory (e.g. ~/workspaces or ../.worktrees)",
+							placeholder = "Worktree directory (e.g. ~/workspaces or ../.worktrees)",
 							icon = "folder",
 							action = "save",
 						},
@@ -367,12 +367,12 @@ function configure.start(cx: WindowCx): ()
 								next_loc = config.DEFAULTS.location
 							end
 							config.set_global_location(next_loc)
-							ui.toast(cx3, "success", "Workspace location updated", next_loc)
+							ui.toast(cx3, "success", "Worktree location updated", next_loc)
 						end
 					)
 				elseif choice.id == "reset" then
 					config.reset_all()
-					ui.toast(cx2, "success", "Workspace settings reset", "Location: " .. config.DEFAULTS.location)
+					ui.toast(cx2, "success", "Worktree settings reset", "Location: " .. config.DEFAULTS.location)
 				end
 			end
 		)

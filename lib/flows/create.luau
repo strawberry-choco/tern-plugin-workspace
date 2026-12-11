@@ -1,6 +1,6 @@
 --!strict
 
--- Create workspace: a git worktree for a new branch, opened as its own session
+-- Create worktree: a git worktree for a new branch, opened as its own session
 -- and recorded. The from-branch variant replaces the name prompt with a picker
 -- over the repository's local branches.
 
@@ -25,14 +25,14 @@ end
 --- The second line of a base-branch failure: git's or the plugin's own reason, plus the scope that
 --- named the branch, since that setting is the one the user has to change.
 local function base_branch_detail(effective: config.Effective, err: string?): string
-	local detail = err or "Check workspace settings"
+	local detail = err or "Check worktree settings"
 	if effective.base_branch == "" then
 		return detail
 	end
 	return detail .. " · base branch from " .. effective.base_branch_source
 end
 
---- Where the workspace for `branch_name` would go, or nil after reporting why it cannot: the
+--- Where the worktree for `branch_name` would go, or nil after reporting why it cannot: the
 --- location setting is unusable, or the directory already exists — a recorded workspace there is
 --- switched to instead of failing, anything else asks for the setting to change.
 local function resolve_free_worktree_dir(
@@ -44,20 +44,20 @@ local function resolve_free_worktree_dir(
 	local worktree_path, path_err =
 		config.resolve_workspace_dir(effective_cfg.location, repo_root, branch_name)
 	if worktree_path == nil then
-		ui.toast(cx, "error", "Invalid workspace location", path_err or effective_cfg.location)
+		ui.toast(cx, "error", "Invalid worktree location", path_err or effective_cfg.location)
 		return nil
 	end
 	if tern.fs.exists(worktree_path) then
 		local existing_rec = store.get(tern.sha256(worktree_path):sub(1, 16))
 		if existing_rec ~= nil then
 			switch.open(cx, existing_rec)
-			ui.toast(cx, "info", "Switched to existing workspace", existing_rec.name)
+			ui.toast(cx, "info", "Switched to existing worktree", existing_rec.name)
 		else
 			ui.toast(
 				cx,
 				"error",
-				"Workspace path already exists",
-				worktree_path .. " · change the Workspace location setting (" .. effective_cfg.location_source .. ")"
+				"Worktree path already exists",
+				worktree_path .. " · change the Worktree location setting (" .. effective_cfg.location_source .. ")"
 			)
 		end
 		return nil
@@ -108,7 +108,7 @@ local function create_workspace(
 		end
 		set_creating(nil)
 		if not ok then
-			ui.toast(cx1, "error", "Failed to create workspace", add_err or worktree_path)
+			ui.toast(cx1, "error", "Failed to create worktree", add_err or worktree_path)
 			return
 		end
 
@@ -136,7 +136,7 @@ local function create_workspace(
 			ui.toast(
 				cx1,
 				"error",
-				"Workspace created but not recorded",
+				"Worktree created but not recorded",
 				tostring(persist_err) .. " · the directory " .. worktree_path .. " exists"
 			)
 			return
@@ -151,8 +151,8 @@ local function create_workspace(
 			ui.toast(
 				cx1,
 				"error",
-				"Workspace created, its session did not open",
-				tostring(session_err) .. " · switch to the workspace again to retry"
+				"Worktree created, its session did not open",
+				tostring(session_err) .. " · switch to the worktree again to retry"
 			)
 			return
 		end
@@ -161,23 +161,23 @@ local function create_workspace(
 		if bound ~= nil then
 			app_state.set_active(bound)
 		end
-		ui.toast(cx1, "success", "Workspace created", branch_name .. " → " .. worktree_path)
+		ui.toast(cx1, "success", "Worktree created", branch_name .. " → " .. worktree_path)
 		-- Last, so anything this raises cannot lose the record or the session binding.
 		run_setup_commands(cx1, worktree_path, effective_cfg.setup_commands)
 	end)
 end
 
--- Create workspace flow:
+-- Create worktree flow:
 -- 1. Resolve git repo root from `start_dir` (or focused pane cwd)
--- 2. Prompt user for workspace / branch name
--- 3. Resolve base branch & workspace location from config
+-- 2. Prompt user for worktree / branch name
+-- 3. Resolve base branch & worktree location from config
 -- 4. Create git worktree
 -- 5. Record the workspace — before the session, so an interruption after the worktree
 --    exists (a reload losing the callback, a refused session) still leaves it reachable
 -- 6. Open it as a Tern session, bind the record to it, and type the setup commands
 function create.start(cx: WindowCx, start_dir: string?): ()
 	if ui.is_ios() then
-		ui.toast(cx, "error", "Workspaces require desktop Tern", "Git worktrees cannot run on iOS")
+		ui.toast(cx, "error", "Worktrees require desktop Tern", "Git worktrees cannot run on iOS")
 		return
 	end
 	local cwd = if start_dir ~= nil and start_dir ~= "" then start_dir else session_ops.focused_cwd(cx)
@@ -203,7 +203,7 @@ function create.start(cx: WindowCx, start_dir: string?): ()
 		ui.prompt(
 			cx1,
 			{
-				placeholder = "Workspace / branch name for " .. repo_name .. " (from " .. base_hint .. ")",
+				placeholder = "Worktree / branch name for " .. repo_name .. " (from " .. base_hint .. ")",
 				icon = "branch",
 				action = "create",
 			},
@@ -211,7 +211,7 @@ function create.start(cx: WindowCx, start_dir: string?): ()
 				local branch_name = ui.trim(raw_name)
 				local valid, val_err = config.validate_branch_name(branch_name)
 				if not valid then
-					ui.toast(cx2, "error", "Invalid workspace/branch name", val_err or branch_name)
+					ui.toast(cx2, "error", "Invalid worktree/branch name", val_err or branch_name)
 					return
 				end
 
@@ -235,7 +235,7 @@ function create.start(cx: WindowCx, start_dir: string?): ()
 	end)
 end
 
--- Create workspace from an existing branch flow:
+-- Create worktree from an existing branch flow:
 -- 1. Resolve git repo root from the focused pane cwd
 -- 2. List the repo's local branches, newest first, with the worktree each is checked out at
 -- 3. Pick one: a checked-out branch cannot get a second worktree (git refuses it), so its
@@ -243,7 +243,7 @@ end
 -- 4. The same create steps run, with the branch itself as the base
 function create.from_branch(cx: WindowCx): ()
 	if ui.is_ios() then
-		ui.toast(cx, "error", "Workspaces require desktop Tern", "Git worktrees cannot run on iOS")
+		ui.toast(cx, "error", "Worktrees require desktop Tern", "Git worktrees cannot run on iOS")
 		return
 	end
 	session_ops.sync_current(cx)
@@ -307,7 +307,7 @@ function create.from_branch(cx: WindowCx): ()
 			ui.pick(
 				cx2,
 				{
-					placeholder = "Branch of " .. repo_name .. " to open as a workspace",
+					placeholder = "Branch of " .. repo_name .. " to open as a worktree",
 					icon = "branch",
 					action = "create",
 					items = items,
@@ -332,7 +332,7 @@ function create.from_branch(cx: WindowCx): ()
 						local existing_rec = store.find_by_branch(repo_root, branch_name)
 						if existing_rec ~= nil then
 							switch.open(cx3, existing_rec)
-							ui.toast(cx3, "info", "Switched to existing workspace", existing_rec.name)
+							ui.toast(cx3, "info", "Switched to existing worktree", existing_rec.name)
 						else
 							ui.toast(
 								cx3,

@@ -633,7 +633,7 @@ end
 -- Commands
 tern.command({
 	id = "create",
-	title = "Create workspace",
+	title = "Create worktree",
 	icon = "folder-plus",
 	keys = { "ctrl+alt+shift+w" },
 	run = function(cx)
@@ -643,7 +643,7 @@ tern.command({
 
 tern.command({
 	id = "create_from_branch",
-	title = "Create workspace from branch",
+	title = "Create worktree from branch",
 	icon = "branch",
 	run = function(cx)
 		create_flow.from_branch(cx)
@@ -652,7 +652,7 @@ tern.command({
 
 tern.command({
 	id = "delete",
-	title = "Delete workspace",
+	title = "Delete worktree",
 	icon = "trash",
 	available = function(_cx)
 		return app_state.active() ~= nil or store.count() > 0
@@ -664,7 +664,7 @@ tern.command({
 
 tern.command({
 	id = "switch",
-	title = "Switch workspace",
+	title = "Switch worktree",
 	icon = "tree",
 	available = function(_cx)
 		return store.count() > 0
@@ -676,7 +676,7 @@ tern.command({
 
 tern.command({
 	id = "configure",
-	title = "Configure workspace settings",
+	title = "Configure worktree settings",
 	icon = "sliders",
 	run = function(cx)
 		configure_flow.start(cx)
@@ -701,7 +701,7 @@ tern.command({
 -- Files pane header button
 tern.files.button({
 	id = "create",
-	title = "Create workspace from project",
+	title = "Create worktree from project",
 	icon = "folder-plus",
 	run = function(files, cx)
 		create_flow.start(cx, files.root)

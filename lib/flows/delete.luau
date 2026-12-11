@@ -1,6 +1,6 @@
 --!strict
 
--- Delete workspace: remove the worktree (a dirty one asks for force first),
+-- Delete worktree: remove the worktree (a dirty one asks for force first),
 -- optionally the branch, the record, and the session. A session this window
 -- does not hold is closed by handoff through kv instead (see session_ops).
 
@@ -36,12 +36,12 @@ local function finalize(cx: WindowCx, rec: WorkspaceRecord, delete_branch: boole
 		if session_note ~= nil then
 			detail = detail .. "; " .. session_note
 		end
-		ui.toast(cx, "info", "Workspace deleted (branch kept)", detail)
+		ui.toast(cx, "info", "Worktree deleted (branch kept)", detail)
 	elseif session_note ~= nil then
-		ui.toast(cx, "info", "Workspace deleted (session elsewhere)", session_note)
+		ui.toast(cx, "info", "Worktree deleted (session elsewhere)", session_note)
 	else
 		local detail = if delete_branch then rec.branch .. " (branch deleted)" else rec.path
-		ui.toast(cx, "success", "Workspace deleted", detail)
+		ui.toast(cx, "success", "Worktree deleted", detail)
 	end
 end
 
@@ -76,19 +76,19 @@ local function execute_delete(cx: WindowCx, rec: WorkspaceRecord, delete_branch:
 			ui.pick(
 				cx1,
 				{
-					placeholder = "Workspace has uncommitted changes: " .. rec.name,
+					placeholder = "Worktree has uncommitted changes: " .. rec.name,
 					icon = "warn",
 					action = "confirm",
 					items = {
 						{
 							id = "cancel",
 							label = "Cancel",
-							detail = "Keep workspace and uncommitted changes",
+							detail = "Keep worktree and uncommitted changes",
 							icon = "x",
 						},
 						{
 							id = "force_delete",
-							label = "Force delete workspace & session",
+							label = "Force delete worktree & session",
 							detail = "Discard uncommitted changes at " .. rec.path,
 							icon = "trash",
 						},
@@ -103,7 +103,7 @@ local function execute_delete(cx: WindowCx, rec: WorkspaceRecord, delete_branch:
 			return
 		end
 
-		ui.toast(cx1, "error", "Failed to delete workspace", err or rec.path)
+		ui.toast(cx1, "error", "Failed to delete worktree", err or rec.path)
 	end)
 end
 
@@ -111,25 +111,25 @@ local function confirm_delete_workspace(cx: WindowCx, rec: WorkspaceRecord): ()
 	ui.pick(
 		cx,
 		{
-			placeholder = "Delete workspace '" .. rec.name .. "'? (" .. rec.path .. ")",
+			placeholder = "Delete worktree '" .. rec.name .. "'? (" .. rec.path .. ")",
 			icon = "trash",
 			action = "confirm",
 			items = {
 				{
 					id = "cancel",
 					label = "Cancel",
-					detail = "Keep workspace and session",
+					detail = "Keep worktree and session",
 					icon = "x",
 				},
 				{
 					id = "delete_keep_branch",
-					label = "Delete workspace & session (keep branch)",
+					label = "Delete worktree & session (keep branch)",
 					detail = "Removes worktree and closes session '" .. rec.session_name .. "'",
 					icon = "trash",
 				},
 				{
 					id = "delete_with_branch",
-					label = "Delete workspace, session & branch",
+					label = "Delete worktree, session & branch",
 					detail = "Removes worktree, closes session, and deletes branch '" .. rec.branch .. "'",
 					icon = "trash",
 				},
@@ -153,7 +153,7 @@ function delete.start(cx: WindowCx, target_id: string?): ()
 	if target_id ~= nil then
 		local rec = store.get(target_id)
 		if rec == nil then
-			ui.toast(cx, "error", "Workspace not found", target_id)
+			ui.toast(cx, "error", "Worktree not found", target_id)
 			return
 		end
 		confirm_delete_workspace(cx, rec)
@@ -168,7 +168,7 @@ function delete.start(cx: WindowCx, target_id: string?): ()
 
 	local all = store.list()
 	if #all == 0 then
-		ui.toast(cx, "info", "No workspaces to delete")
+		ui.toast(cx, "info", "No worktrees to delete")
 		return
 	end
 
@@ -186,7 +186,7 @@ function delete.start(cx: WindowCx, target_id: string?): ()
 	ui.pick(
 		cx,
 		{
-			placeholder = "Select workspace to delete",
+			placeholder = "Select worktree to delete",
 			icon = "trash",
 			action = "delete",
 			items = items,
